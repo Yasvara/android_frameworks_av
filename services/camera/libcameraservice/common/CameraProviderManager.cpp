@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include "common/DepthPhotoProcessor.h"
 #include "hidl/HidlProviderInfo.h"
 #include "aidl/AidlProviderInfo.h"
@@ -76,7 +77,27 @@ namespace {
 const bool kEnableLazyHal(property_get_bool("ro.camera.enableLazyHal", false));
 const std::string kExternalProviderName = "external/0";
 const std::string kVirtualProviderName = "virtual/0";
+const std::string kVendorLazyProviderName =
+        "android.hardware.camera.provider.ICameraProvider/vendor_qti/0";
 } // anonymous namespace
+
+bool CameraProviderManager::isVendorLazyStopProvider(const std::string& providerName) {
+    return providerName == kVendorLazyProviderName;
+}
+
+bool CameraProviderManager::ProviderInfo::isVendorLazyStop() const {
+    return CameraProviderManager::isVendorLazyStopProvider(mProviderName);
+}
+
+bool CameraProviderManager::hasActiveProviderRefs() const {
+    std::lock_guard<std::mutex> lock(mProviderInterfaceMapLock);
+    return !mCameraProviderByCameraId.empty() || !mTorchProviderByCameraId.empty();
+}
+
+bool CameraProviderManager::hasTorchRef(const std::string& cameraId) const {
+    std::lock_guard<std::mutex> lock(mProviderInterfaceMapLock);
+    return mTorchProviderByCameraId.find(cameraId) != mTorchProviderByCameraId.end();
+}
 
 const float CameraProviderManager::kDepthARTolerance = .1f;
 const bool CameraProviderManager::kFrameworkJpegRDisabled =
@@ -215,7 +236,19 @@ status_t CameraProviderManager::tryToAddAidlProvidersLocked() {
                     __FUNCTION__);
             return res;
         }
-        addAidlProviderLocked(aidlServiceName);
+        status_t addRes = addAidlProviderLocked(aidlServiceName);
+        if (addRes != OK && isVendorLazyStopProvider(aidlServiceName)) {
+            // Provider tidak lagi di class hal: pancing start sekali saat boot agar
+            // onServiceRegistration() mengisi cache karakteristik lalu berhenti saat idle.
+            ALOGI("%s: Bootstrapping lazy vendor camera provider %s",
+                  __FUNCTION__, aidlServiceName.c_str());
+            std::thread([name = aidlServiceName]() {
+                AIBinder* binder = AServiceManager_waitForService(name.c_str());
+                if (binder != nullptr) {
+                    AIBinder_decStrong(binder);
+                }
+            }).detach();
+        }
     }
     return OK;
 }
@@ -272,6 +305,16 @@ std::pair<int, int> CameraProviderManager::getCameraCount() const {
         }
     }
     return std::make_pair(systemCameraCount, publicCameraCount);
+}
+
+bool CameraProviderManager::hasProvider(const std::string& providerName) const {
+    std::lock_guard<std::mutex> lock(mInterfaceMutex);
+    for (const auto& provider : mProviders) {
+        if (provider->mProviderName == providerName && !provider->mDevices.empty()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::vector<std::string> CameraProviderManager::getCameraDeviceIds(std::unordered_map<
@@ -591,7 +634,33 @@ status_t CameraProviderManager::turnOnTorchWithStrengthLevel(const std::string &
     auto deviceInfo = findDeviceInfoLocked(id);
     if (deviceInfo == nullptr) return NAME_NOT_FOUND;
 
-    return deviceInfo->turnOnTorchWithStrengthLevel(torchStrength);
+    sp<ProviderInfo> parentProvider = deviceInfo->mParentProvider.promote();
+    if (parentProvider == nullptr) {
+        return DEAD_OBJECT;
+    }
+    std::shared_ptr<HalCameraProvider> halCameraProvider = nullptr;
+    IPCTransport providerTransport = parentProvider->getIPCTransport();
+    status_t res = OK;
+    if (providerTransport == IPCTransport::HIDL) {
+        res = setTorchModeT<HidlProviderInfo, HidlHalCameraProvider>(parentProvider,
+                &halCameraProvider);
+    } else if (providerTransport == IPCTransport::AIDL) {
+        res = setTorchModeT<AidlProviderInfo, AidlHalCameraProvider>(parentProvider,
+                &halCameraProvider);
+    } else {
+        ALOGE("%s Invalid provider transport", __FUNCTION__);
+        return INVALID_OPERATION;
+    }
+    if (res != OK) {
+        return res;
+    }
+    saveRef(DeviceMode::TORCH, deviceInfo->mId, halCameraProvider);
+
+    res = deviceInfo->turnOnTorchWithStrengthLevel(torchStrength);
+    if (res != OK) {
+        removeRef(DeviceMode::TORCH, deviceInfo->mId, /*quiet*/ true);
+    }
+    return res;
 }
 
 bool CameraProviderManager::shouldSkipTorchStrengthUpdate(const std::string &id,
@@ -652,34 +721,50 @@ status_t CameraProviderManager::setTorchMode(const std::string &id, bool enabled
     auto deviceInfo = findDeviceInfoLocked(id);
     if (deviceInfo == nullptr) return NAME_NOT_FOUND;
 
-    // Pass the camera ID to start interface so that it will save it to the map of ICameraProviders
-    // that are currently in use.
     sp<ProviderInfo> parentProvider = deviceInfo->mParentProvider.promote();
     if (parentProvider == nullptr) {
         return DEAD_OBJECT;
     }
+
+    // Jika senter sudah OFF dan vendor provider sedang berhenti, jangan bangunkan HAL.
+    if (!enabled && parentProvider->getIPCTransport() == IPCTransport::AIDL) {
+        auto* aidlProvider = static_cast<AidlProviderInfo*>(parentProvider.get());
+        if (aidlProvider->isVendorLazyStop() &&
+            !hasTorchRef(deviceInfo->mId) &&
+            !aidlProvider->isProviderInterfaceActive()) {
+            return OK;
+        }
+    }
+
     std::shared_ptr<HalCameraProvider> halCameraProvider = nullptr;
     IPCTransport providerTransport = parentProvider->getIPCTransport();
     status_t res = OK;
     if (providerTransport == IPCTransport::HIDL) {
         res = setTorchModeT<HidlProviderInfo, HidlHalCameraProvider>(parentProvider,
                 &halCameraProvider);
-        if (res != OK) {
-            return res;
-        }
     } else if (providerTransport == IPCTransport::AIDL) {
         res = setTorchModeT<AidlProviderInfo, AidlHalCameraProvider>(parentProvider,
                 &halCameraProvider);
-        if (res != OK) {
-            return res;
-        }
     } else {
         ALOGE("%s Invalid provider transport", __FUNCTION__);
         return INVALID_OPERATION;
     }
-    saveRef(DeviceMode::TORCH, deviceInfo->mId, halCameraProvider);
+    if (res != OK) {
+        return res;
+    }
 
-    return deviceInfo->setTorchMode(enabled);
+    if (enabled) {
+        saveRef(DeviceMode::TORCH, deviceInfo->mId, halCameraProvider);
+        res = deviceInfo->setTorchMode(true);
+        if (res != OK) {
+            removeRef(DeviceMode::TORCH, deviceInfo->mId, /*quiet*/ true);
+        }
+        return res;
+    } else {
+        res = deviceInfo->setTorchMode(false);
+        removeRef(DeviceMode::TORCH, deviceInfo->mId, /*quiet*/ true);
+        return res;
+    }
 }
 
 status_t CameraProviderManager::setUpVendorTags() {
@@ -858,6 +943,7 @@ status_t CameraProviderManager::openAidlInjectionSession(const std::string &id,
 
     auto interface = aidlDeviceInfo3->startDeviceInterface();
     if (interface == nullptr) {
+        removeRef(DeviceMode::CAMERA, id, /*quiet*/ true);
         return DEAD_OBJECT;
     }
 
@@ -920,57 +1006,66 @@ status_t CameraProviderManager::openHidlSession(const std::string &id,
 
 void CameraProviderManager::saveRef(DeviceMode usageType, const std::string &cameraId,
         std::shared_ptr<HalCameraProvider> provider) {
-    if (!kEnableLazyHal) {
-        return;
-    }
-    ALOGV("Saving camera provider %s for camera device %s", provider->mDescriptor.c_str(),
-              cameraId.c_str());
-    std::lock_guard<std::mutex> lock(mProviderInterfaceMapLock);
-    std::unordered_map<std::string, std::shared_ptr<HalCameraProvider>> *primaryMap, *alternateMap;
-    if (usageType == DeviceMode::TORCH) {
-        primaryMap = &mTorchProviderByCameraId;
-        alternateMap = &mCameraProviderByCameraId;
-    } else {
-        primaryMap = &mCameraProviderByCameraId;
-        alternateMap = &mTorchProviderByCameraId;
-    }
+    sp<AidlProviderInfo> lazyProvider;
+    {
+        std::lock_guard<std::mutex> lock(mProviderInterfaceMapLock);
+        lazyProvider = mVendorLazyProvider.promote();
+        if (!kEnableLazyHal && lazyProvider == nullptr) {
+            return;
+        }
+        ALOGV("Saving camera provider %s for camera device %s", provider->mDescriptor.c_str(),
+                  cameraId.c_str());
+        std::unordered_map<std::string, std::shared_ptr<HalCameraProvider>> *primaryMap,
+                *alternateMap;
+        if (usageType == DeviceMode::TORCH) {
+            primaryMap = &mTorchProviderByCameraId;
+            alternateMap = &mCameraProviderByCameraId;
+        } else {
+            primaryMap = &mCameraProviderByCameraId;
+            alternateMap = &mTorchProviderByCameraId;
+        }
 
-    (*primaryMap)[cameraId] = provider;
-    auto search = alternateMap->find(cameraId);
-    if (search != alternateMap->end()) {
-        ALOGW("%s: Camera device %s is using both torch mode and camera mode simultaneously. "
-                "That should not be possible", __FUNCTION__, cameraId.c_str());
+        (*primaryMap)[cameraId] = provider;
+        auto search = alternateMap->find(cameraId);
+        if (search != alternateMap->end()) {
+            ALOGW("%s: Camera device %s is using both torch mode and camera mode simultaneously.",
+                    __FUNCTION__, cameraId.c_str());
+        }
     }
-    ALOGV("%s: Camera device %s connected", __FUNCTION__, cameraId.c_str());
+    if (lazyProvider != nullptr) {
+        lazyProvider->cancelIdleStop();
+    }
 }
 
-void CameraProviderManager::removeRef(DeviceMode usageType, const std::string &cameraId) {
-    if (!kEnableLazyHal) {
-        return;
+void CameraProviderManager::removeRef(DeviceMode usageType, const std::string &cameraId,
+        bool quiet) {
+    sp<AidlProviderInfo> lazyProvider;
+    bool shouldScheduleStop = false;
+    {
+        std::lock_guard<std::mutex> lock(mProviderInterfaceMapLock);
+        lazyProvider = mVendorLazyProvider.promote();
+        if (!kEnableLazyHal && lazyProvider == nullptr) {
+            return;
+        }
+        ALOGV("Removing camera device %s", cameraId.c_str());
+        auto* providerMap = (usageType == DeviceMode::TORCH)
+                ? &mTorchProviderByCameraId
+                : &mCameraProviderByCameraId;
+        auto search = providerMap->find(cameraId);
+        if (search != providerMap->end()) {
+            providerMap->erase(search);
+            IPCThreadState::self()->flushCommands();
+        } else if (!quiet) {
+            ALOGE("%s: Asked to remove reference for camera %s, but no reference to it was found.",
+                    __FUNCTION__, cameraId.c_str());
+        }
+        shouldScheduleStop =
+                (lazyProvider != nullptr) &&
+                mCameraProviderByCameraId.empty() &&
+                mTorchProviderByCameraId.empty();
     }
-    ALOGV("Removing camera device %s", cameraId.c_str());
-    std::unordered_map<std::string, std::shared_ptr<HalCameraProvider>> *providerMap;
-    if (usageType == DeviceMode::TORCH) {
-        providerMap = &mTorchProviderByCameraId;
-    } else {
-        providerMap = &mCameraProviderByCameraId;
-    }
-    std::lock_guard<std::mutex> lock(mProviderInterfaceMapLock);
-    auto search = providerMap->find(cameraId);
-    if (search != providerMap->end()) {
-        // Drop the reference to this ICameraProvider. This is safe to do immediately (without an
-        // added delay) because hwservicemanager guarantees to hold the reference for at least five
-        // more seconds.  We depend on this behavior so that if the provider is unreferenced and
-        // then referenced again quickly, we do not let the HAL exit and then need to immediately
-        // restart it. An example when this could happen is switching from a front-facing to a
-        // rear-facing camera. If the HAL were to exit during the camera switch, the camera could
-        // appear janky to the user.
-        providerMap->erase(cameraId);
-        IPCThreadState::self()->flushCommands();
-    } else {
-        ALOGE("%s: Asked to remove reference for camera %s, but no reference to it was found. This "
-                "could mean removeRef was called twice for the same camera ID.", __FUNCTION__,
-                cameraId.c_str());
+    if (shouldScheduleStop) {
+        lazyProvider->scheduleIdleStop();
     }
 }
 
@@ -2509,6 +2604,9 @@ status_t CameraProviderManager::addAidlProviderLocked(const std::string& newProv
             // Do not add new instances for lazy HAL external provider or aidl
             // binders previously seen.
             if (preexisting || providerInfo->isExternalLazyHAL()) {
+                if (providerInfo->getIPCTransport() == IPCTransport::AIDL) {
+                    static_cast<AidlProviderInfo*>(providerInfo.get())->onServiceReregistered();
+                }
                 return ALREADY_EXISTS;
             } else {
                 ALOGW("%s: The new provider instance will get initialized immediately after the"
@@ -2530,6 +2628,10 @@ status_t CameraProviderManager::addAidlProviderLocked(const std::string& newProv
         mAidlProviderWithBinders.emplace(newProvider);
     }
 
+    if (isVendorLazyStopProvider(providerNameUsed)) {
+        std::lock_guard<std::mutex> lock(mProviderInterfaceMapLock);
+        mVendorLazyProvider = providerInfo;
+    }
     mProviders.push_back(providerInfo);
     mProviderInstanceId++;
 
@@ -2909,14 +3011,15 @@ status_t CameraProviderManager::ProviderInfo::cameraDeviceStatusChangeLocked(
         CameraDeviceStatus newStatus) {
     bool known = false;
     std::string cameraId;
+    CameraDeviceStatus oldStatus = CameraDeviceStatus::NOT_PRESENT;
     for (auto& deviceInfo : mDevices) {
         if (deviceInfo->mName == cameraDeviceName) {
             Mutex::Autolock l(deviceInfo->mDeviceAvailableLock);
+            oldStatus = deviceInfo->mStatus;
             ALOGI("Camera device %s status is now %s, was %s", cameraDeviceName.c_str(),
                     FrameworkDeviceStatusToString(newStatus),
-                    FrameworkDeviceStatusToString(deviceInfo->mStatus));
+                    FrameworkDeviceStatusToString(oldStatus));
             deviceInfo->mStatus = newStatus;
-            // TODO: Handle device removal (NOT_PRESENT)
             cameraId = deviceInfo->mId;
             known = true;
             deviceInfo->mIsDeviceAvailable =
@@ -2925,7 +3028,6 @@ status_t CameraProviderManager::ProviderInfo::cameraDeviceStatusChangeLocked(
             break;
         }
     }
-    // Previously unseen device; status must not be NOT_PRESENT
     if (!known) {
         if (newStatus == CameraDeviceStatus::NOT_PRESENT) {
             ALOGW("Camera provider %s says an unknown camera device %s is not present. Curious.",
@@ -2935,10 +3037,11 @@ status_t CameraProviderManager::ProviderInfo::cameraDeviceStatusChangeLocked(
         addDevice(cameraDeviceName, newStatus, &cameraId);
     } else if (newStatus == CameraDeviceStatus::NOT_PRESENT) {
         removeDevice(cameraId);
-    } else if (isExternalLazyHAL()) {
-        // Do not notify CameraService for PRESENT->PRESENT (lazy HAL restart)
-        // because NOT_AVAILABLE is set on CameraService::connect and a PRESENT
-        // notif. would overwrite it
+    } else if (isExternalLazyHAL() ||
+               (isVendorLazyStop() &&
+                oldStatus == CameraDeviceStatus::PRESENT &&
+                newStatus == CameraDeviceStatus::PRESENT)) {
+        // Jangan timpa NOT_AVAILABLE di CameraService saat lazy HAL restart
         return BAD_VALUE;
     }
 
@@ -3049,7 +3152,9 @@ void CameraProviderManager::ProviderInfo::torchModeStatusChangeInternal(
                 known = true;
                 systemCameraKind = deviceInfo->mSystemCameraKind;
                 if (TorchModeStatus::AVAILABLE_ON != newStatus) {
-                    mManager->removeRef(CameraProviderManager::DeviceMode::TORCH, id);
+                    deviceInfo->mTorchStrengthLevel = 0;
+                    mManager->removeRef(CameraProviderManager::DeviceMode::TORCH, id,
+                                        /*quiet*/ true);
                 }
                 break;
             }

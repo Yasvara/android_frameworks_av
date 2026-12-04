@@ -23,6 +23,11 @@
 #include <aidl/android/hardware/camera/provider/BnCameraProviderCallback.h>
 #include <aidl/android/hardware/camera/device/ICameraDevice.h>
 
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 namespace android {
 
 struct AidlProviderInfo : public CameraProviderManager::ProviderInfo {
@@ -38,6 +43,14 @@ struct AidlProviderInfo : public CameraProviderManager::ProviderInfo {
             const std::string &providerName,
             const std::string &providerInstance,
             CameraProviderManager *manager);
+    virtual ~AidlProviderInfo() override;
+
+    bool isLazyHal() const;
+    bool isProviderInterfaceActive() const;
+    bool shouldIgnoreBinderDeath();
+    void scheduleIdleStop();
+    void cancelIdleStop();
+    void onServiceReregistered();
 
     static status_t mapToStatusT(const ndk::ScopedAStatus& s);
 
@@ -169,6 +182,25 @@ struct AidlProviderInfo : public CameraProviderManager::ProviderInfo {
         std::vector<aidl::android::hardware::camera::provider::CameraIdAndStreamCombination>
                 *halCameraIdsAndStreamCombinations,
         bool *earlyExit);
+    enum class IdleStopState {
+        RUNNING,
+        STOPPING,
+        STOPPED,
+    };
+
+    void startIdleStopWorker();
+    void idleStopLoop();
+    void performIdleStop();
+
+    mutable std::mutex mStopMutex;
+    std::condition_variable mStopCv;
+    std::thread mIdleStopThread;
+    IdleStopState mStopState = IdleStopState::RUNNING;
+    bool mCallbacksRegistered = false;
+    bool mStopScheduled = false;
+    bool mShutdown = false;
+    std::chrono::steady_clock::time_point mStopDeadline;
+
     std::shared_ptr<AidlProviderCallbacks> mCallbacks = nullptr;
     struct AIBinderCookie {
         wp<AidlProviderInfo> providerInfo;

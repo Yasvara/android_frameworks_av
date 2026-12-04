@@ -20,7 +20,9 @@
 #include <aidl/AidlUtils.h>
 
 #include <com_android_internal_camera_flags.h>
+#include <android-base/properties.h>
 #include <cutils/properties.h>
+#include <stdio.h>
 
 #include <aidlcommonsupport/NativeHandle.h>
 #include <android/binder_manager.h>
@@ -36,6 +38,14 @@
 
 namespace {
 const bool kEnableLazyHal(property_get_bool("ro.camera.enableLazyHal", false));
+constexpr auto kVendorIdleStopDelay = std::chrono::seconds(15);
+constexpr char kVendorCameraSleepProp[] = "persist.sys.camera.provider_sleep";
+
+// Default off. Laras writes Settings.Global yasvara_camera_provider_sleep and
+// CameraServiceProxy mirrors it here.
+bool vendorCameraSleepEnabled() {
+    return property_get_bool(kVendorCameraSleepProp, false);
+}
 } // anonymous namespace
 
 namespace android {
@@ -105,6 +115,187 @@ AidlProviderInfo::AidlProviderInfo(
             CameraProviderManager *manager) :
             CameraProviderManager::ProviderInfo(providerName, providerInstance, manager) {}
 
+AidlProviderInfo::~AidlProviderInfo() {
+    {
+        std::lock_guard<std::mutex> lock(mStopMutex);
+        mShutdown = true;
+        mStopScheduled = false;
+    }
+    mStopCv.notify_all();
+    if (mIdleStopThread.joinable()) {
+        mIdleStopThread.join();
+    }
+}
+
+bool AidlProviderInfo::isLazyHal() const {
+    return kEnableLazyHal || isVendorLazyStop();
+}
+
+bool AidlProviderInfo::isProviderInterfaceActive() const {
+    if (mSavedInterface != nullptr || !mActiveInterface.expired()) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(mStopMutex);
+    return mStopState == IdleStopState::RUNNING;
+}
+
+void AidlProviderInfo::startIdleStopWorker() {
+    if (!isVendorLazyStop() || mIdleStopThread.joinable()) {
+        return;
+    }
+    mIdleStopThread = std::thread(&AidlProviderInfo::idleStopLoop, this);
+}
+
+void AidlProviderInfo::scheduleIdleStop() {
+    if (!isVendorLazyStop() || !vendorCameraSleepEnabled()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mStopMutex);
+        if (mShutdown || mStopState != IdleStopState::RUNNING) {
+            return;
+        }
+        mStopDeadline = std::chrono::steady_clock::now() + kVendorIdleStopDelay;
+        mStopScheduled = true;
+    }
+    mStopCv.notify_all();
+}
+
+void AidlProviderInfo::cancelIdleStop() {
+    if (!isVendorLazyStop()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mStopMutex);
+        mStopScheduled = false;
+    }
+    mStopCv.notify_all();
+}
+
+void AidlProviderInfo::onServiceReregistered() {
+    if (!isVendorLazyStop()) {
+        return;
+    }
+    bool externalWake = false;
+    {
+        std::lock_guard<std::mutex> lock(mStopMutex);
+        if (mStopState == IdleStopState::STOPPED) {
+            // Dibangunkan oleh proses lain (mis. IPostProcService) di luar startProviderInterface()
+            mStopState = IdleStopState::RUNNING;
+            mCallbacksRegistered = false;
+            externalWake = true;
+        }
+    }
+    if (externalWake) {
+        ALOGI("Vendor camera provider %s started externally; arming idle stop",
+              mProviderName.c_str());
+        scheduleIdleStop();
+    }
+}
+
+bool AidlProviderInfo::shouldIgnoreBinderDeath() {
+    if (!isVendorLazyStop()) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mStopMutex);
+        if (mStopState != IdleStopState::RUNNING) {
+            return true;
+        }
+    }
+    // Jika provider mati saat TIDAK ada kamera/senter aktif, anggap idle stop biasa:
+    // JANGAN removeProvider() dan JANGAN kirim NOT_PRESENT!
+    if (!mManager->hasActiveProviderRefs()) {
+        {
+            std::lock_guard<std::mutex> lock(mStopMutex);
+            mStopState = IdleStopState::STOPPED;
+            mCallbacksRegistered = false;
+            mStopScheduled = false;
+        }
+        mStopCv.notify_all();
+        return true;
+    }
+    return false;
+}
+
+void AidlProviderInfo::idleStopLoop() {
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(mStopMutex);
+            mStopCv.wait(lock, [this] { return mShutdown || mStopScheduled; });
+            if (mShutdown) {
+                return;
+            }
+            if (mStopCv.wait_until(lock, mStopDeadline, [this] {
+                    return mShutdown || !mStopScheduled;
+                })) {
+                if (mShutdown) {
+                    return;
+                }
+                continue;
+            }
+            // Jika deadline sempat digeser maju, tunggu sampai deadline baru
+            if (std::chrono::steady_clock::now() < mStopDeadline) {
+                continue;
+            }
+            mStopScheduled = false;
+        }
+        performIdleStop();
+    }
+}
+
+void AidlProviderInfo::performIdleStop() {
+    if (!vendorCameraSleepEnabled()) {
+        return;
+    }
+    sp<CameraProviderManager::StatusListener> listener = mManager->getStatusListener();
+    if (listener != nullptr && listener->hasActiveClients()) {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> ifLock(mManager->mInterfaceMutex);
+        if ((listener != nullptr && listener->hasActiveClients()) ||
+            mManager->hasActiveProviderRefs() ||
+            mSavedInterface != nullptr ||
+            !mActiveInterface.expired()) {
+            return;
+        }
+        std::lock_guard<std::mutex> stopLock(mStopMutex);
+        if (mShutdown || mStopScheduled || mStopState != IdleStopState::RUNNING) {
+            return;
+        }
+        mStopState = IdleStopState::STOPPING;
+        mCallbacksRegistered = false;
+    }
+
+    // Lakukan ctl.interface_stop & tunggu unregister di LUAR semua lock!
+    const std::string ctlName = "aidl/" + mProviderName;
+    AIBinder* check = AServiceManager_checkService(mProviderName.c_str());
+    if (check != nullptr) {
+        AIBinder_decStrong(check);
+        ALOGI("Stopping idle vendor camera provider: %s", ctlName.c_str());
+        if (!android::base::SetProperty("ctl.interface_stop", ctlName)) {
+            ALOGW("ctl.interface_stop %s failed", ctlName.c_str());
+        } else {
+            for (int i = 0; i < 80; i++) {
+                AIBinder* b = AServiceManager_checkService(mProviderName.c_str());
+                if (b == nullptr) {
+                    break;
+                }
+                AIBinder_decStrong(b);
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> stopLock(mStopMutex);
+        mStopState = IdleStopState::STOPPED;
+    }
+    mStopCv.notify_all();
+}
+
 status_t AidlProviderInfo::initializeAidlProvider(
         std::shared_ptr<ICameraProvider>& interface, int64_t currentDeviceState) {
 
@@ -148,11 +339,17 @@ status_t AidlProviderInfo::initializeAidlProvider(
         }
     }
 
-    if (!kEnableLazyHal) {
+    if (!isLazyHal()) {
         // Save HAL reference indefinitely
         mSavedInterface = interface;
     } else {
         mActiveInterface = interface;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mStopMutex);
+        mStopState = IdleStopState::RUNNING;
+        mCallbacksRegistered = true;
     }
 
     ALOGV("%s: Setting device state for %s: 0x%" PRIx64,
@@ -200,6 +397,10 @@ status_t AidlProviderInfo::initializeAidlProvider(
     mIsRemote = interface->isRemote();
 
     initializeProviderInfoCommon(devices);
+    if (isVendorLazyStop()) {
+        startIdleStopWorker();
+        scheduleIdleStop();
+    }
     return OK;
 }
 
@@ -207,6 +408,11 @@ void AidlProviderInfo::binderDied(void *cookie) {
     AIBinderCookie* binderCookie = reinterpret_cast<AIBinderCookie*>(cookie);
     sp<AidlProviderInfo> provider = binderCookie->providerInfo.promote();
     if (provider != nullptr) {
+        if (provider->shouldIgnoreBinderDeath()) {
+            ALOGI("Ignoring expected death of idle lazy provider '%s'",
+                  provider->mProviderInstance.c_str());
+            return;
+        }
         ALOGI("Camera provider '%s' has died; removing it", provider->mProviderInstance.c_str());
         provider->mManager->removeProvider(provider->mProviderInstance);
     }
@@ -268,6 +474,10 @@ private:
 };
 
 status_t AidlProviderInfo::dumpInterface(int fd, const Vector<String16>& argsP) {
+    if (isVendorLazyStop() && !isProviderInterfaceActive()) {
+        dprintf(fd, "  (Vendor camera provider currently stopped / lazy idle)\n");
+        return OK;
+    }
     const std::shared_ptr<ICameraProvider> interface = startProviderInterface();
     if (interface == nullptr) {
         return DEAD_OBJECT;
@@ -324,56 +534,82 @@ const std::shared_ptr<ICameraProvider> AidlProviderInfo::startProviderInterface(
         return mSavedInterface;
     }
 
-    if (!kEnableLazyHal) {
+    if (!isLazyHal()) {
         ALOGE("Bad provider state! Should not be here on a non-lazy HAL!");
         return nullptr;
+    }
+
+    if (isVendorLazyStop()) {
+        std::unique_lock<std::mutex> stopLock(mStopMutex);
+        mStopScheduled = false;
+        mStopCv.wait(stopLock, [this] {
+            return mStopState != IdleStopState::STOPPING;
+        });
     }
 
     auto interface = mActiveInterface.lock();
     if (interface != nullptr) {
         ALOGV("Camera provider (%s) already in use. Re-using instance.", mProviderName.c_str());
+        if (isVendorLazyStop()) {
+            scheduleIdleStop();
+        }
         return interface;
     }
 
+    bool needSetup = false;
     // Try to get service without starting
     interface = ICameraProvider::fromBinder(
             ndk::SpAIBinder(AServiceManager_checkService(mProviderName.c_str())));
     if (interface != nullptr) {
-        // Service is already running. Cache and return.
-        mActiveInterface = interface;
-        return interface;
+        std::lock_guard<std::mutex> stopLock(mStopMutex);
+        needSetup = !mCallbacksRegistered;
+    } else {
+        ALOGI("Waking lazy camera provider: %s", mProviderName.c_str());
+        interface = mManager->mAidlServiceProxy->getService(mProviderName);
+        if (interface == nullptr) {
+            ALOGE("%s: %s service not started", __FUNCTION__, mProviderName.c_str());
+            return nullptr;
+        }
+        for (auto& device : mDevices) {
+            device->mIsDeviceAvailable = false;
+        }
+        needSetup = true;
     }
 
-    ALOGV("Camera provider actually needs restart, calling getService(%s)", mProviderName.c_str());
-    interface = mManager->mAidlServiceProxy->getService(mProviderName);
-
-    if (interface == nullptr) {
-        ALOGE("%s: %s service not started", __FUNCTION__, mProviderName.c_str());
-        return nullptr;
+    if (interface->isRemote()) {
+        auto link = AIBinder_linkToDeath(interface->asBinder().get(), mDeathRecipient.get(),
+                new AIBinderCookie{this});
+        if (link != STATUS_OK) {
+            ALOGW("%s: Unable to link to provider '%s' death notifications",
+                    __FUNCTION__, mProviderName.c_str());
+            if (!isVendorLazyStop()) {
+                mManager->removeProvider(std::string(mProviderInstance));
+            }
+            return nullptr;
+        }
     }
 
-    // Set all devices as ENUMERATING, provider should update status
-    // to PRESENT after initializing.
-    // This avoids failing getCameraDeviceInterface_V3_x before devices
-    // are ready.
-    for (auto& device : mDevices) {
-      device->mIsDeviceAvailable = false;
+    if (needSetup) {
+        interface->setCallback(mCallbacks);
+        interface->notifyDeviceStateChange(mDeviceState);
+        if (isVendorLazyStop()) {
+            // Pastikan tabel device internal QTI CamX/CHI ter-init sebelum open/getCameraDeviceInterface
+            std::vector<std::string> ids;
+            interface->getCameraIdList(&ids);
+        }
     }
 
-    interface->setCallback(mCallbacks);
-    auto link = AIBinder_linkToDeath(interface->asBinder().get(), mDeathRecipient.get(),
-            new AIBinderCookie{this});
-    if (link != STATUS_OK) {
-        ALOGW("%s: Unable to link to provider '%s' death notifications",
-                __FUNCTION__, mProviderName.c_str());
-        mManager->removeProvider(std::string(mProviderInstance));
-        return nullptr;
+    {
+        std::lock_guard<std::mutex> stopLock(mStopMutex);
+        mStopState = IdleStopState::RUNNING;
+        mCallbacksRegistered = true;
     }
-
-    // Send current device state
-    interface->notifyDeviceStateChange(mDeviceState);
-    // Cache interface to return early for future calls.
     mActiveInterface = interface;
+
+    // Jaring pengaman untuk pemanggilan one-shot (warmUp / isSessionConfigurationSupported / dll.)
+    if (isVendorLazyStop()) {
+        scheduleIdleStop();
+    }
 
     return interface;
 }
@@ -820,7 +1056,9 @@ AidlProviderInfo::AidlDeviceInfo3::AidlDeviceInfo3(
         addSharedSessionConfigurationTags(id);
     }
 
-    if (!kEnableLazyHal) {
+    sp<AidlProviderInfo> aidlParent =
+            static_cast<AidlProviderInfo*>(parentProvider.get());
+    if (aidlParent == nullptr || !aidlParent->isLazyHal()) {
         // Save HAL reference indefinitely
         mSavedInterface = interface;
     }
@@ -828,6 +1066,9 @@ AidlProviderInfo::AidlDeviceInfo3::AidlDeviceInfo3(
 
 status_t AidlProviderInfo::AidlDeviceInfo3::setTorchMode(bool enabled) {
     const std::shared_ptr<camera::device::ICameraDevice> interface = startDeviceInterface();
+    if (interface == nullptr) {
+        return DEAD_OBJECT;
+    }
     ::ndk::ScopedAStatus s = interface->setTorchMode(enabled);
     if (!s.isOk()) {
         ALOGE("%s Unable to set torch mode: %s", __FUNCTION__, s.getMessage());
@@ -881,6 +1122,13 @@ status_t AidlProviderInfo::AidlDeviceInfo3::getTorchStrengthLevel(int32_t *torch
     if (torchStrength == nullptr) {
         return BAD_VALUE;
     }
+    sp<AidlProviderInfo> parentProvider =
+            static_cast<AidlProviderInfo*>(mParentProvider.promote().get());
+    if (parentProvider != nullptr && parentProvider->isVendorLazyStop() &&
+        !parentProvider->isProviderInterfaceActive()) {
+        *torchStrength = mTorchDefaultStrengthLevel > 0 ? mTorchDefaultStrengthLevel : 1;
+        return OK;
+    }
     const std::shared_ptr<camera::device::ICameraDevice> interface = startDeviceInterface();
     if (interface == nullptr) {
         return DEAD_OBJECT;
@@ -927,6 +1175,13 @@ AidlProviderInfo::AidlDeviceInfo3::startDeviceInterface() {
 }
 
 status_t AidlProviderInfo::AidlDeviceInfo3::dumpState(int fd) {
+    sp<AidlProviderInfo> parentProvider =
+            static_cast<AidlProviderInfo*>(mParentProvider.promote().get());
+    if (parentProvider != nullptr && parentProvider->isVendorLazyStop() &&
+        !parentProvider->isProviderInterfaceActive()) {
+        dprintf(fd, "  (Device state skipped: vendor provider currently stopped)\n");
+        return OK;
+    }
     const std::shared_ptr<camera::device::ICameraDevice> interface = startDeviceInterface();
     if (interface == nullptr) {
         return DEAD_OBJECT;
@@ -1200,8 +1455,9 @@ status_t AidlProviderInfo::isConcurrentSessionConfigurationSupported(
           return OK;
       }
 
-      // Check if the provider is currently active - not going to start it up for this notification
-      auto interface = mSavedInterface != nullptr ? mSavedInterface : mActiveInterface.lock();
+      auto interface = isLazyHal()
+              ? startProviderInterface()
+              : (mSavedInterface != nullptr ? mSavedInterface : mActiveInterface.lock());
       if (interface == nullptr) {
           // TODO: This might be some other problem
           return INVALID_OPERATION;

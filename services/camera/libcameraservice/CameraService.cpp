@@ -38,6 +38,11 @@
 #include <aidl/AidlCameraService.h>
 #include <android-base/macros.h>
 #include <android-base/parseint.h>
+#include <android-base/properties.h>
+#include <android/binder_manager.h>
+
+#include <chrono>
+#include <thread>
 #include <android-base/strings.h>
 #include <android/companion/virtualnative/IVirtualDeviceManagerNative.h>
 #include <binder/ActivityManager.h>
@@ -807,7 +812,6 @@ Status CameraService::getNumberOfCameras(int32_t type,
         const AttributionSourceState& clientAttribution, int32_t devicePolicy,
         int32_t* numCameras) {
     ATRACE_CALL();
-
     if (isInvalidPolicy(devicePolicy)) {
         *numCameras = 0;
         return Status::ok();
@@ -1281,7 +1285,6 @@ Status CameraService::getCameraInfo(int cameraId, const CameraCompatibilityInfo&
         const AttributionSourceState& clientAttribution, int32_t devicePolicy,
         CameraInfo* cameraInfo) {
     ATRACE_CALL();
-
     if (isInvalidPolicy(devicePolicy)) {
         return STATUS_ERROR(ERROR_ILLEGAL_ARGUMENT,
                 "Invalid device policy associated with context");
@@ -1370,7 +1373,6 @@ Status CameraService::getCameraCharacteristics(const std::string& unresolvedCame
         const AttributionSourceState& clientAttribution, int32_t devicePolicy,
         CameraMetadata* cameraInfo) {
     ATRACE_CALL();
-
     if (!cameraInfo) {
         ALOGE("%s: cameraInfo is NULL", __FUNCTION__);
         return STATUS_ERROR(ERROR_ILLEGAL_ARGUMENT, "cameraInfo is NULL");
@@ -2254,7 +2256,6 @@ Status CameraService::connect(
         /*out*/
         sp<ICamera>* device) {
     ATRACE_CALL();
-
     if (isInvalidPolicy(devicePolicy)) {
         return STATUS_ERROR(ERROR_ILLEGAL_ARGUMENT,
                 "Invalid device policy associated with context");
@@ -2405,7 +2406,6 @@ Status CameraService::connectDeviceImpl(
         int32_t devicePolicy, bool sharedMode, bool isVendorClient,
         /*out*/sp<hardware::camera2::ICameraDeviceUser>* device) {
     ATRACE_CALL();
-
     if (isInvalidPolicy(devicePolicy)) {
         return STATUS_ERROR(ERROR_ILLEGAL_ARGUMENT,
                 "Invalid device policy associated with context");
@@ -2965,7 +2965,6 @@ Status CameraService::turnOnTorchWithStrengthLevel(const std::string& unresolved
         int32_t torchStrength, const sp<IBinder>& clientBinder,
         const AttributionSourceState& clientAttribution, int32_t devicePolicy) {
     ATRACE_CALL();
-
     if (isInvalidPolicy(devicePolicy)) {
         return STATUS_ERROR(ERROR_ILLEGAL_ARGUMENT,
                 "Invalid device policy associated with context");
@@ -3108,7 +3107,6 @@ Status CameraService::setTorchMode(const std::string& unresolvedCameraId, bool e
         const sp<IBinder>& clientBinder, const AttributionSourceState& clientAttribution,
         int32_t devicePolicy) {
     ATRACE_CALL();
-
     if (enabled && clientBinder == nullptr) {
         ALOGE("%s: torch client binder is NULL", __FUNCTION__);
         return STATUS_ERROR(ERROR_ILLEGAL_ARGUMENT,
@@ -5384,6 +5382,10 @@ void CameraService::ClientEventListener::onClientAdded(
         sp<CameraService::BasicClient>>& descriptor) {
     const auto& basicClient = descriptor.getValue();
     if (basicClient.get() != nullptr) {
+        if (CameraService::BasicClient::sCameraService != nullptr) {
+            CameraService::BasicClient::sCameraService->mActiveClientCount.fetch_add(
+                    1, std::memory_order_acq_rel);
+        }
         BatteryNotifier& notifier(BatteryNotifier::getInstance());
         notifier.noteStartCamera(toString8(descriptor.getKey()),
                 static_cast<int>(basicClient->getClientUid()));
@@ -5395,6 +5397,10 @@ void CameraService::ClientEventListener::onClientRemoved(
         sp<CameraService::BasicClient>>& descriptor) {
     const auto& basicClient = descriptor.getValue();
     if (basicClient.get() != nullptr) {
+        if (CameraService::BasicClient::sCameraService != nullptr) {
+            CameraService::BasicClient::sCameraService->mActiveClientCount.fetch_sub(
+                    1, std::memory_order_acq_rel);
+        }
         BatteryNotifier& notifier(BatteryNotifier::getInstance());
         notifier.noteStopCamera(toString8(descriptor.getKey()),
                 static_cast<int>(basicClient->getClientUid()));

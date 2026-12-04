@@ -57,6 +57,7 @@
 #include "utils/AttributionAndPermissionUtils.h"
 #include "utils/VirtualDeviceCameraIdMapper.h"
 
+#include <atomic>
 #include <set>
 #include <string>
 #include <list>
@@ -148,6 +149,10 @@ public:
             TorchModeStatus newStatus,
             SystemCameraKind kind) override;
     virtual void        onNewProviderRegistered() override;
+
+    virtual bool hasActiveClients() const override {
+        return mActiveClientCount.load(std::memory_order_acquire) > 0;
+    }
 
     /////////////////////////////////////////////////////////////////////
     // ICameraService
@@ -1372,6 +1377,10 @@ private:
      */
     void updateOpenCloseStatus(const std::string& cameraId, bool open,
             const std::string& packageName, bool sharedMode);
+
+    // Online, shared, and offline camera clients. Lock-free so the vendor
+    // provider idle stop can run without taking mServiceLock.
+    std::atomic<int32_t> mActiveClientCount{0};
 
     // flashlight control
     sp<CameraFlashlight> mFlashlight;
