@@ -212,11 +212,10 @@ const MUSIC_MIN_MS: u64 = 3000;
 /// Bumped when what a scan makes changes, so every game is scanned again.
 const SCAN_VERSION: &[u8] = b"hentak-scan 2: music";
 
-/// Scans every container file under `roots`. Returns None when the files are unchanged since
-/// `previous` (a catalog's fingerprint).
-pub fn scan(roots: &[std::path::PathBuf], previous: Option<u64>, threads: usize, max_ms: u32) -> Option<Scan> {
+/// Container files under `roots` (path, size, mtime), sorted.
+fn container_files(roots: &[std::path::PathBuf]) -> Vec<(std::path::PathBuf, u64, i64)> {
     use std::os::unix::fs::MetadataExt;
-    let mut files: Vec<(std::path::PathBuf, u64, i64)> = Vec::new();
+    let mut files = Vec::new();
     let mut stack: Vec<std::path::PathBuf> = roots.to_vec();
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
@@ -230,15 +229,88 @@ pub fn scan(roots: &[std::path::PathBuf], previous: Option<u64>, threads: usize,
         }
     }
     files.sort();
-    // From metadata alone, so an unchanged game costs a directory walk and no reads; only
-    // container files count, since games rewrite their caches and logs all the time.
+    files
+}
+
+/// From metadata alone, so an unchanged game costs a directory walk and no reads; only container
+/// files count, since games rewrite their caches and logs all the time.
+fn fingerprint(version: &[u8], files: &[(std::path::PathBuf, u64, i64)]) -> u64 {
     let mut fp = 0xcbf2_9ce4_8422_2325u64;
-    fnv(&mut fp, SCAN_VERSION);
-    for (path, size, mtime) in &files {
+    fnv(&mut fp, version);
+    for (path, size, mtime) in files {
         fnv(&mut fp, path.to_string_lossy().as_bytes());
         fnv(&mut fp, &size.to_le_bytes());
         fnv(&mut fp, &mtime.to_le_bytes());
     }
+    fp
+}
+
+/// Bumped when what an event table holds changes.
+const EVENTS_VERSION: &[u8] = b"hentak-events 1";
+
+/// The event table of every soundbank under `roots` (bare or in packages): its fingerprint and
+/// entries, or None when the files are unchanged since `previous`.
+pub fn events(roots: &[std::path::PathBuf], previous: Option<u64>) -> Option<(u64, Vec<(u32, crate::sounds::Named)>)> {
+    let files = container_files(roots);
+    let fp = fingerprint(EVENTS_VERSION, &files);
+    if previous == Some(fp) {
+        return None;
+    }
+    let mut h = crate::hirc::Hierarchy::default();
+    for (path, size, _) in &files {
+        let Ok(f) = std::fs::File::open(path) else { continue };
+        let Some(head) = read_at(&f, 0, 8) else { continue };
+        match &head[..4] {
+            b"BKHD" => add_bank(&f, 0, *size, &mut h),
+            b"AKPK" => {
+                let header = u32::from_le_bytes(head[4..8].try_into().unwrap()) as u64;
+                if header + 8 > *size {
+                    continue;
+                }
+                let Some(hb) = read_at(&f, 0, header as usize + 8) else { continue };
+                for e in crate::bank::akpk_entries(&hb).into_iter().flatten().filter(|e| e.bank) {
+                    if e.offset + e.size as u64 <= *size {
+                        add_bank(&f, e.offset, e.size as u64, &mut h);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((fp, h.classify()))
+}
+
+/// The hierarchy of the soundbank at `base` (`len` bytes), read chunk by chunk: only BKHD's
+/// version and HIRC, never the media.
+fn add_bank(f: &std::fs::File, base: u64, len: u64, h: &mut crate::hirc::Hierarchy) {
+    let (mut at, mut version) = (0u64, None);
+    while at + 8 <= len {
+        let Some(c) = read_at(f, base + at, 8) else { return };
+        let size = u32::from_le_bytes(c[4..8].try_into().unwrap()) as u64;
+        if at + 8 + size > len {
+            return;
+        }
+        match &c[..4] {
+            b"BKHD" => version = read_at(f, base + at + 8, 4).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())),
+            b"HIRC" => {
+                if version.is_some_and(crate::hirc::supported) {
+                    if let Some(body) = read_at(f, base + at + 8, size as usize) {
+                        h.add(&body);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        at += 8 + size;
+    }
+}
+
+/// Scans every container file under `roots`. Returns None when the files are unchanged since
+/// `previous` (a catalog's fingerprint).
+pub fn scan(roots: &[std::path::PathBuf], previous: Option<u64>, threads: usize, max_ms: u32) -> Option<Scan> {
+    let files = container_files(roots);
+    let fp = fingerprint(SCAN_VERSION, &files);
     if previous == Some(fp) {
         return None;
     }

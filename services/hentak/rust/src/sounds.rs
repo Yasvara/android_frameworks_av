@@ -1,9 +1,9 @@
 //! A game's own sound calls as evidence for its hits. framefx/sounds, inside the game, records the
 //! events it posts into a ring this side maps read-only (system_server hands it over). An onset
-//! right after the game started a gun, a blast or a skill plays; one after only music, UI or a
-//! voice line, or after no new event at all while the game is posting and nothing that vibrates
-//! has started lately (a beat of the music, an ambience loop), stays quiet. An event this side
-//! can't name leaves the hit to the tagger, and so does everything while the game posts nothing.
+//! right after the game started a gun, a blast or a skill plays; any other onset stays quiet: one
+//! after only music, UI, a voice line or a named sound of no vibrating kind, or after no new event
+//! at all (a beat of the music, which plays on from one event, an ambience loop). An event known
+//! only by its id leaves the hit to the tagger, and so does everything while the game posts nothing.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{fence, AtomicU64, Ordering};
@@ -22,12 +22,11 @@ const NAME: u32 = 8;
 const BEFORE_NS: u64 = 400_000_000;
 /// ...and this long after it: the two clocks' jitter.
 const AFTER_NS: u64 = 30_000_000;
-/// After a sound that vibrates starts, onsets with no event of their own may still be its own (a
-/// long skill), so the tagger decides them for this long.
-const HOLD_NS: u64 = 2_500_000_000;
-/// A game silent this long posts nothing this side can use.
-const LIVE_NS: u64 = 30_000_000_000;
-const KEEP_NS: u64 = HOLD_NS + BEFORE_NS;
+/// A game silent this long posts nothing this side can use: its hooks are gone, or another engine
+/// plays. Menus may go minutes with only their music.
+const LIVE_NS: u64 = 600_000_000_000;
+/// Posts kept behind the newest: the window, and the worker running behind the audio.
+const KEEP_NS: u64 = BEFORE_NS + 2_000_000_000;
 
 /// What a sound is, in the tagger's label order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +51,7 @@ impl Class {
     }
 
     /// Which of several starting at once makes the hit.
-    fn rank(self) -> u8 {
+    pub(crate) fn rank(self) -> u8 {
         match self {
             Class::Explosion => 6,
             Class::Gun => 5,
@@ -75,18 +74,20 @@ pub fn classify(name: &str) -> Option<Option<Class>> {
         .map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()))
         .filter(|w| !w.is_empty())
         .collect();
-    let any = |list: &[&str]| words.iter().any(|w| list.contains(w));
+    // A plural counts as its word (skills, hits).
+    let any = |list: &[&str]| words.iter().any(|w| list.contains(w) || (w.len() > 3 && w.strip_suffix('s').is_some_and(|s| list.contains(&s))));
     let prefix = |list: &[&str]| words.iter().any(|w| list.iter().any(|p| w.starts_with(p)));
     if any(&["stop", "pause", "resume", "mute", "unmute", "set", "reset", "init", "load", "unload", "rtpc", "state"]) {
         return Some(None);
     }
-    let class = if any(&["vo", "voice", "vox", "speech", "talk", "chat"]) || prefix(&["dialog"]) {
+    let class = if any(&["vo", "voice", "vox", "speech", "talk", "chat", "dialogue"]) {
         Class::Voice
     } else if any(&["bgm", "music", "mus", "jukebox", "song", "stinger"]) || prefix(&["music"]) {
         Class::Music
     } else if any(&["ui", "menu", "click", "button", "btn", "hud", "popup", "page", "tab", "gacha", "reward", "notify", "notice", "tips", "login", "toast"]) {
         Class::Ui
-    } else if any(&["amb", "env", "weather", "rain", "birds", "insects"]) || prefix(&["ambien", "environment"]) {
+    } else if any(&["amb", "env", "weather", "rain", "birds", "insects", "standby", "idle"]) || prefix(&["ambien", "environment"]) {
+        // Idle loops with it: a character standing, a monster waiting to charge.
         Class::Ambience
     } else if any(&["foot", "step", "steps", "walk", "run", "jog", "sprint", "land", "jump", "foley", "cloth", "move", "movement", "locomotion"]) || prefix(&["footstep"]) {
         Class::Footstep
@@ -115,17 +116,145 @@ pub fn classify(name: &str) -> Option<Option<Class>> {
 pub enum Evidence {
     /// It started this just before.
     Started(Class),
-    /// It started only sounds that don't vibrate, or nothing while nothing that does plays.
+    /// It started only sounds that don't vibrate, or nothing.
     Quiet,
-    /// The tagger decides.
+    /// It started a sound known here only by its id, or it posts nothing: the tagger decides.
     Unknown,
 }
 
-/// The class of a post, or that it is unnamed here.
+/// What a name says a call does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Named {
+    /// Starts no sound: a stop, a setting.
+    Silent,
+    Class(Class),
+    /// A sound of no class here, so of no vibrating kind.
+    Other,
+}
+
+/// Classes in table code order (the tagger's label order).
+const CLASSES: [Class; 12] = [
+    Class::Gun,
+    Class::Explosion,
+    Class::Impact,
+    Class::Swing,
+    Class::Skill,
+    Class::Fire,
+    Class::Footstep,
+    Class::Engine,
+    Class::Ui,
+    Class::Voice,
+    Class::Music,
+    Class::Ambience,
+];
+
+impl Named {
+    pub fn of(name: &str) -> Self {
+        match classify(name) {
+            Some(None) => Named::Silent,
+            Some(Some(c)) => Named::Class(c),
+            None => Named::Other,
+        }
+    }
+
+    /// Its byte in an event table: 0 silent, 1 other, 2 + the class's label index.
+    fn code(self) -> u8 {
+        match self {
+            Named::Silent => 0,
+            Named::Other => 1,
+            Named::Class(c) => 2 + CLASSES.iter().position(|&x| x == c).unwrap_or(0) as u8,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Named::Silent),
+            1 => Some(Named::Other),
+            c => CLASSES.get(c as usize - 2).map(|&c| Named::Class(c)),
+        }
+    }
+}
+
+/// Event id → what its sound is, for a game whose calls carry ids only: hentak_scan builds it from
+/// the game's own soundbanks.
+pub type EventTable = HashMap<u32, Named>;
+
+const TABLE_MAGIC: &[u8; 4] = b"HTEV";
+const TABLE_VERSION: u32 = 1;
+
+/// An event table file: "HTEV", u32 version, u64 fingerprint of the files it was read from, u32
+/// count, then count × (u32 id, u8 code).
+pub fn encode_table(fingerprint: u64, entries: &[(u32, Named)]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(20 + entries.len() * 5);
+    b.extend_from_slice(TABLE_MAGIC);
+    b.extend_from_slice(&TABLE_VERSION.to_le_bytes());
+    b.extend_from_slice(&fingerprint.to_le_bytes());
+    b.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for &(id, named) in entries {
+        b.extend_from_slice(&id.to_le_bytes());
+        b.push(named.code());
+    }
+    b
+}
+
+/// The fingerprint and entries of an event table file.
+pub fn decode_table(b: &[u8]) -> Option<(u64, EventTable)> {
+    if b.get(..4)? != TABLE_MAGIC || u32::from_le_bytes(b.get(4..8)?.try_into().ok()?) != TABLE_VERSION {
+        return None;
+    }
+    let fingerprint = u64::from_le_bytes(b.get(8..16)?.try_into().ok()?);
+    let count = u32::from_le_bytes(b.get(16..20)?.try_into().ok()?) as usize;
+    let rows = b.get(20..20 + count.checked_mul(5)?)?;
+    let table = rows
+        .chunks_exact(5)
+        .filter_map(|r| Some((u32::from_le_bytes(r[..4].try_into().ok()?), Named::from_code(r[4])?)))
+        .collect();
+    Some((fingerprint, table))
+}
+
+/// A post as heard here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Heard {
     Class(Class),
+    Other,
     Unnamed,
+}
+
+// In a game that names none of its calls and has no table, ids are learnt from what follows their posts: an id whose posts are
+// often followed, at the game's latency, by an onset near the loudest lately is the player's own
+// gun, reload or hit (the closest, loudest sounds), and plays like a named one. Distant enemy fire
+// and ambience stay with the rules.
+const LEARN_POSTS: u32 = 4;
+const LEARN_HITS: f32 = 0.4;
+const LEARN_DROP_HITS: f32 = 0.2;
+const LEARN_DB: f32 = -15.0;
+const LEARN_DROP_DB: f32 = -18.0;
+const LEARN_GUN_DB: f32 = -6.0;
+const LEARN_EMA: f32 = 0.3;
+const LEARN_MAX_IDS: usize = 4096;
+
+/// What one id's posts have been followed by.
+#[derive(Clone, Copy, Debug, Default)]
+struct Learnt {
+    posts: u32,
+    hits: u32,
+    /// Onset loudness against the loudest lately, dB, averaged toward the latest.
+    rel_db: f32,
+    class: Option<Class>,
+}
+
+impl Learnt {
+    fn judge(&mut self) {
+        if self.posts < LEARN_POSTS {
+            return;
+        }
+        let rate = self.hits as f32 / self.posts as f32;
+        if rate >= LEARN_HITS && self.rel_db >= LEARN_DB {
+            self.class = Some(if self.rel_db >= LEARN_GUN_DB { Class::Gun } else { Class::Impact });
+        } else if rate < LEARN_DROP_HITS || self.rel_db < LEARN_DROP_DB {
+            self.class = None;
+        }
+    }
 }
 
 pub struct Sounds {
@@ -134,11 +263,23 @@ pub struct Sounds {
     unmap: bool,
     capacity: u64,
     next: u64,
-    /// id → class, from the names the game hashed and the posts that named their event.
-    names: HashMap<u32, Option<Class>>,
-    posts: VecDeque<(u64, Heard)>,
+    /// id → what its name says, from the names the game hashed and the posts that named their event.
+    names: HashMap<u32, Named>,
+    /// What the game's banks say of ids it never names.
+    table: Option<std::sync::Arc<EventTable>>,
+    /// Time, what it was, its place among all posts read, its id, and whether an onset was put
+    /// down to it.
+    posts: VecDeque<(u64, Heard, u64, u32, bool)>,
+    /// Ids nothing names, by what followed them.
+    learnt: HashMap<u32, Learnt>,
+    /// Posts handed out by [`Sounds::take_vibrating`] so far, by place.
+    taken: u64,
     last_post: u64,
-    last_vibrating: u64,
+    /// The newest call of any kind: a game busy with its engine is live even when all it does is
+    /// stop, set and name things (a menu under its BGM).
+    last_call: u64,
+    /// When the ring was attached: a game starting up has hooked its engine before its first call.
+    attached: u64,
     /// Posts read, and of those named here.
     pub read: u64,
     pub named: u64,
@@ -174,9 +315,13 @@ impl Sounds {
             capacity: capacity as u64,
             next: 0,
             names: HashMap::new(),
+            table: None,
             posts: VecDeque::new(),
+            learnt: HashMap::new(),
+            taken: 0,
             last_post: 0,
-            last_vibrating: 0,
+            last_call: 0,
+            attached: 0,
             read: 0,
             named: 0,
         })
@@ -209,9 +354,10 @@ impl Sounds {
         }
     }
 
-    /// Posts at the given times (CLOCK_MONOTONIC ns), with no ring behind them.
+    /// Posts at the given times (CLOCK_MONOTONIC ns) of these ids, named or not, with no ring
+    /// behind them.
     #[cfg(test)]
-    pub fn from_posts(posts: &[(u64, &str)]) -> Self {
+    pub fn from_posts(posts: &[(u64, u32, &str)]) -> Self {
         let mut s = Self {
             base: std::ptr::null(),
             len: 0,
@@ -219,14 +365,18 @@ impl Sounds {
             capacity: 1,
             next: 0,
             names: HashMap::new(),
+            table: None,
             posts: VecDeque::new(),
+            learnt: HashMap::new(),
+            taken: 0,
             last_post: 0,
-            last_vibrating: 0,
+            last_call: 0,
+            attached: 0,
             read: 0,
             named: 0,
         };
-        for &(t, name) in posts {
-            s.post(t, 0, name);
+        for &(t, id, name) in posts {
+            s.post(t, id, name);
         }
         s
     }
@@ -240,13 +390,12 @@ impl Sounds {
         let mut i = self.next.max(head.saturating_sub(self.capacity));
         while i < head {
             if let Some((t, kind, a, text)) = self.record(i) {
+                self.last_call = self.last_call.max(t);
                 let n = text.iter().position(|&c| c == 0).unwrap_or(TEXT);
                 let name = std::str::from_utf8(&text[..n]).unwrap_or("");
                 match kind {
                     NAME if !name.is_empty() => {
-                        if let Some(c) = classify(name) {
-                            self.names.insert(a, c);
-                        }
+                        self.names.insert(a, Named::of(name));
                     }
                     POST => self.post(t, a, name),
                     _ => {}
@@ -261,35 +410,98 @@ impl Sounds {
         }
     }
 
-    fn post(&mut self, t: u64, id: u32, name: &str) {
-        let class = if name.is_empty() {
-            self.names.get(&id).copied()
-        } else {
-            let c = classify(name);
-            if let Some(c) = c {
-                self.names.insert(id, c);
-            }
-            c
-        };
-        self.read += 1;
-        let heard = match class {
-            Some(None) => return, // a stop or a setting: no sound starts
-            Some(Some(c)) => {
-                self.named += 1;
-                Heard::Class(c)
-            }
-            None => Heard::Unnamed,
-        };
-        self.last_post = self.last_post.max(t);
-        if matches!(heard, Heard::Class(c) if c.vibrates()) {
-            self.last_vibrating = self.last_vibrating.max(t);
-        }
-        self.posts.push_back((t, heard));
+    /// Marks the ring attached at `now` (CLOCK_MONOTONIC ns).
+    pub fn set_attached(&mut self, now: u64) {
+        self.attached = now;
     }
 
-    /// Whether the game posted lately, as of `now` (CLOCK_MONOTONIC ns).
+    /// The game's event table, for ids its calls never name.
+    pub fn set_table(&mut self, table: Option<std::sync::Arc<EventTable>>) {
+        self.table = table;
+    }
+
+    pub fn table_len(&self) -> usize {
+        self.table.as_ref().map_or(0, |t| t.len())
+    }
+
+    fn post(&mut self, t: u64, id: u32, name: &str) {
+        self.last_call = self.last_call.max(t);
+        let named = if name.is_empty() {
+            self.names.get(&id).or_else(|| self.table.as_ref()?.get(&id)).copied().or_else(|| {
+                // Only for a game nothing names: where names or a table exist, the rest are theirs.
+                let learning = self.table.is_none() && self.names.is_empty();
+                if !learning || (self.learnt.len() >= LEARN_MAX_IDS && !self.learnt.contains_key(&id)) {
+                    return None;
+                }
+                let l = self.learnt.entry(id).or_default();
+                l.posts += 1;
+                l.judge();
+                l.class.map(Named::Class)
+            })
+        } else {
+            let n = Named::of(name);
+            self.names.insert(id, n);
+            Some(n)
+        };
+        self.read += 1;
+        let heard = match named {
+            Some(Named::Silent) => return,
+            Some(Named::Class(c)) => Heard::Class(c),
+            Some(Named::Other) => Heard::Other,
+            None => Heard::Unnamed,
+        };
+        if heard != Heard::Unnamed {
+            self.named += 1;
+        }
+        self.last_post = self.last_post.max(t);
+        self.posts.push_back((t, heard, self.read, id, false));
+    }
+
+    /// Whether the game called its engine lately, as of `now` (CLOCK_MONOTONIC ns).
     pub fn live(&self, now: u64) -> bool {
-        self.last_post != 0 && now < self.last_post + LIVE_NS
+        let since = if self.last_call != 0 { self.last_call } else { self.attached };
+        since != 0 && now < since + LIVE_NS
+    }
+
+    /// Vibrating posts not handed out yet, in the order read, leaving out any older than `since`
+    /// (CLOCK_MONOTONIC ns): each goes to one taker once.
+    pub fn take_vibrating(&mut self, since: u64) -> Vec<(u64, Class)> {
+        let taken = self.taken;
+        let out = self
+            .posts
+            .iter()
+            .filter(|p| p.2 > taken && p.0 >= since)
+            .filter_map(|&(t, heard, ..)| match heard {
+                Heard::Class(c) if c.vibrates() => Some((t, c)),
+                _ => None,
+            })
+            .collect();
+        self.taken = self.read;
+        out
+    }
+
+    /// Puts an onset at `onset`, `rel_db` against the loudest lately, down to the learnt ids posted
+    /// `lag` before it (the game's latency, give or take), each post once.
+    pub fn learn(&mut self, onset: u64, lag: std::ops::RangeInclusive<u64>, rel_db: f32) {
+        let (from, to) = (onset.saturating_sub(*lag.end()), onset.saturating_sub(*lag.start()));
+        let mut ids: Vec<u32> = Vec::new();
+        for p in self.posts.iter_mut().filter(|p| p.0 >= from && p.0 <= to && !p.4) {
+            if self.learnt.contains_key(&p.3) && !ids.contains(&p.3) {
+                p.4 = true;
+                ids.push(p.3);
+            }
+        }
+        for id in ids {
+            let Some(l) = self.learnt.get_mut(&id) else { continue };
+            l.rel_db = if l.hits == 0 { rel_db } else { l.rel_db + (rel_db - l.rel_db) * LEARN_EMA };
+            l.hits = (l.hits + 1).min(l.posts);
+            l.judge();
+        }
+    }
+
+    /// Ids learnt to vibrate.
+    pub fn learnt_len(&self) -> usize {
+        self.learnt.values().filter(|l| l.class.is_some()).count()
     }
 
     /// The evidence for an onset at `onset` (CLOCK_MONOTONIC ns).
@@ -299,25 +511,42 @@ impl Sounds {
         }
         let (from, to) = (onset.saturating_sub(BEFORE_NS), onset + AFTER_NS);
         let mut best: Option<Class> = None;
-        let (mut unnamed, mut quiet) = (false, false);
-        for &(_, heard) in self.posts.iter().filter(|p| p.0 >= from && p.0 <= to) {
+        let mut unnamed = false;
+        for &(_, heard, ..) in self.posts.iter().filter(|p| p.0 >= from && p.0 <= to) {
             match heard {
                 Heard::Class(c) if c.vibrates() => {
                     if best.is_none_or(|b| c.rank() > b.rank()) {
                         best = Some(c);
                     }
                 }
-                Heard::Class(_) => quiet = true,
                 Heard::Unnamed => unnamed = true,
+                Heard::Class(_) | Heard::Other => {}
             }
         }
         match best {
             Some(c) => Evidence::Started(c),
             None if unnamed => Evidence::Unknown,
-            None if quiet => Evidence::Quiet,
-            None if self.last_vibrating != 0 && onset < self.last_vibrating + HOLD_NS => Evidence::Unknown,
             None => Evidence::Quiet,
         }
+    }
+}
+
+impl Sounds {
+    /// The posts from `before_ns` ahead of an onset to just after it, as class@ms-before, for a
+    /// trace.
+    pub fn around(&self, onset: u64, before_ns: u64) -> String {
+        let from = onset.saturating_sub(before_ns);
+        let mut out = String::new();
+        for &(t, heard, ..) in self.posts.iter().filter(|p| p.0 >= from && p.0 <= onset + AFTER_NS) {
+            let what = match heard {
+                Heard::Class(c) => format!("{c:?}"),
+                Heard::Other => "Other".into(),
+                Heard::Unnamed => "Id".into(),
+            };
+            let ms = (onset as i64 - t as i64) / 1_000_000;
+            out.push_str(&format!(" {what}@{ms}"));
+        }
+        out
     }
 }
 
@@ -332,6 +561,39 @@ impl Drop for Sounds {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_game_that_only_stops_things_is_still_live() {
+        const S: u64 = 1_000_000_000;
+        let s = Sounds::from_posts(&[(10 * S, 1, "Ev_sfx_menu_login_loop_01_stop")]);
+        assert!(s.live(11 * S));
+        assert_eq!(s.evidence(11 * S), Evidence::Quiet, "BGM under a menu stays quiet");
+    }
+
+    #[test]
+    fn ids_followed_by_loud_onsets_learn_to_vibrate() {
+        const MS: u64 = 1_000_000;
+        let posts: Vec<(u64, u32, &str)> = (1..=5u64).flat_map(|k| [(k * 1000 * MS, 9, ""), (k * 1000 * MS + 5 * MS, 4, "")]).collect();
+        let mut s = Sounds::from_posts(&posts);
+        for k in 1..=5u64 {
+            // Each shot (id 9) is heard 100 ms on at the top of the mix; id 4 rides along.
+            s.learn(k * 1000 * MS + 100 * MS, 50 * MS..=210 * MS, -2.0);
+        }
+        assert_eq!(s.learnt_len(), 2, "both posted right before every shot");
+        // An ambience id posted on its own, with onsets far under the loudest, stays out.
+        for k in 6..=12u64 {
+            s.post(k * 1000 * MS, 7, "");
+            s.learn(k * 1000 * MS + 100 * MS, 50 * MS..=210 * MS, -25.0);
+        }
+        assert_eq!(s.learnt.get(&7).and_then(|l| l.class), None);
+        s.post(20_000 * MS, 9, "");
+        assert_eq!(s.take_vibrating(0).last(), Some(&(20_000 * MS, Class::Gun)));
+        // Its posts stop being followed by anything: it goes back to the rules.
+        for k in 21..=40u64 {
+            s.post(k * 1000 * MS, 9, "");
+        }
+        assert_eq!(s.learnt.get(&9).and_then(|l| l.class), None);
+    }
     use super::*;
 
     const CAP: usize = 64;
@@ -394,6 +656,8 @@ mod tests {
         assert_eq!(classify("Ev_sfx_menu_login_loop_01_stop"), Some(None));
         assert_eq!(classify("Ev_global_set_bgm_state"), Some(None));
         assert_eq!(classify("Ev_sfx_cinematic_cutscene"), None);
+        assert_eq!(classify("Ev_sfx_monster_maze_StandBy_Charge_W5_Pam_00"), Some(Some(Class::Ambience)));
+        assert_eq!(classify("Ev_sfx_ui_menu_dialog_small_fadeIn"), Some(Some(Class::Ui)));
     }
 
     #[test]
@@ -404,23 +668,46 @@ mod tests {
         let mut s = f.sounds();
         s.poll();
         assert_eq!(s.evidence(5080 * MS), Evidence::Started(Class::Skill));
-        // A beat with no event of its own, long after the skill.
+        // Beats with no event of their own, soon after the skill and long after.
+        assert_eq!(s.evidence(6500 * MS), Evidence::Quiet);
         assert_eq!(s.evidence(9000 * MS), Evidence::Quiet);
-        // Within the skill's hold: the tagger decides.
-        assert_eq!(s.evidence(6500 * MS), Evidence::Unknown);
     }
 
     #[test]
     fn ids_named_by_the_game_and_unnamed_ones() {
         let mut f = Fake::new();
         f.push(10, NAME, 77, "Ev_sfx_ui_global_common_click");
+        f.push(20, NAME, 99, "Ev_sfx_common_object_show");
         f.push(2000, POST, 77, "");
-        f.push(4000, POST, 88, "");
+        f.push(2500, POST, 88, "");
+        f.push(3000, POST, 99, "");
         let mut s = f.sounds();
         s.poll();
         assert_eq!(s.evidence(2050 * MS), Evidence::Quiet);
-        assert_eq!(s.evidence(4050 * MS), Evidence::Unknown);
-        assert_eq!((s.read, s.named), (2, 1));
+        assert_eq!(s.evidence(2550 * MS), Evidence::Unknown);
+        // Named, of no class: no vibrating kind.
+        assert_eq!(s.evidence(3050 * MS), Evidence::Quiet);
+        assert_eq!((s.read, s.named), (3, 2));
+    }
+
+    #[test]
+    fn the_banks_name_ids_the_game_never_names() {
+        let entries = [(10, Named::Class(Class::Skill)), (11, Named::Class(Class::Music)), (12, Named::Other), (13, Named::Silent)];
+        let (fp, table) = decode_table(&encode_table(42, &entries)).unwrap();
+        assert_eq!((fp, table.len()), (42, 4));
+        let mut f = Fake::new();
+        f.push(1000, POST, 11, "");
+        f.push(1500, POST, 10, "");
+        f.push(2000, POST, 12, "");
+        f.push(2500, POST, 99, "");
+        let mut s = f.sounds();
+        s.set_table(Some(std::sync::Arc::new(table)));
+        s.poll();
+        assert_eq!(s.evidence(1050 * MS), Evidence::Quiet);
+        assert_eq!(s.evidence(1550 * MS), Evidence::Started(Class::Skill));
+        assert_eq!(s.evidence(2050 * MS), Evidence::Quiet);
+        assert_eq!(s.evidence(2550 * MS), Evidence::Unknown);
+        assert_eq!(classify("char_skills"), Some(Some(Class::Skill)));
     }
 
     #[test]
@@ -429,7 +716,8 @@ mod tests {
         f.push(1000, POST, 1, "Ev_bgm_menu");
         let mut s = f.sounds();
         s.poll();
-        assert_eq!(s.evidence(60_000 * MS), Evidence::Unknown);
+        assert_eq!(s.evidence(60_000 * MS), Evidence::Quiet);
+        assert_eq!(s.evidence(700_000 * MS), Evidence::Unknown);
     }
 
     #[test]

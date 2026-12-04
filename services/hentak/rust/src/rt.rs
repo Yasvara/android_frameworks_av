@@ -12,9 +12,9 @@ use crate::model::{embed, CTX_MAX};
 use crate::music::Matcher;
 use crate::onset::{Onset, OnsetCfg};
 use crate::ring::Ring;
-use crate::sounds::{Class, Evidence, Sounds};
+use crate::sounds::{Class, EventTable, Evidence, Sounds};
 use crate::tagger::{self, shm::Session};
-use crate::tap2::{Kind, Sink, Tap2, Verdict};
+use crate::tap2::{Kind, Play, Sink, Tap2, Verdict};
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -101,8 +101,20 @@ struct Shared {
     /// The armed game's own sound calls, and its uid.
     sounds: Mutex<Option<(i32, Arc<Mutex<Sounds>>)>>,
     sounds_gen: AtomicU32,
-    /// Hits the game's calls settled: fired, kept quiet; and left to the tagger.
-    game: [AtomicU64; 3],
+    /// The game's own hits: played at their sound's onset, played where their sound should be,
+    /// onsets kept quiet, onsets left to the rules.
+    game: [AtomicU64; 4],
+    /// Each armed game's event table file, as last read.
+    events: Mutex<HashMap<i32, Events>>,
+    /// debug.hentak.trace: log each hit the game's calls settle.
+    trace: std::sync::atomic::AtomicBool,
+}
+
+struct Events {
+    path: std::path::PathBuf,
+    /// Size and mtime when read.
+    stamp: Option<(u64, std::time::SystemTime)>,
+    table: Option<Arc<EventTable>>,
 }
 
 static SHARED: LazyLock<Shared> = LazyLock::new(|| Shared {
@@ -121,7 +133,41 @@ static SHARED: LazyLock<Shared> = LazyLock::new(|| Shared {
     sounds: Mutex::new(None),
     sounds_gen: AtomicU32::new(0),
     game: Default::default(),
+    events: Mutex::new(HashMap::new()),
+    trace: std::sync::atomic::AtomicBool::new(false),
 });
+
+/// Whether a debug property is set to 1, through bionic.
+fn debug_flag(name: &std::ffi::CStr) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        extern "C" {
+            fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+        }
+        let mut v = [0 as std::ffi::c_char; 92];
+        // SAFETY: PROP_VALUE_MAX is 92 bytes, NUL included.
+        return unsafe { __system_property_get(name.as_ptr(), v.as_mut_ptr()) } == 1 && v[0] == b'1' as std::ffi::c_char;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = name;
+        false
+    }
+}
+
+fn log(msg: &str) {
+    #[cfg(target_os = "android")]
+    {
+        extern "C" {
+            fn __android_log_write(prio: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
+        }
+        let text = std::ffi::CString::new(msg).unwrap_or_default();
+        // SAFETY: both strings are NUL-terminated and outlive the call. 4 = ANDROID_LOG_INFO.
+        unsafe { __android_log_write(4, c"Hentak".as_ptr(), text.as_ptr()) };
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = msg;
+}
 
 pub fn init(post: PostFn) {
     SHARED.post.store(post as *mut (), Ordering::Release);
@@ -210,8 +256,50 @@ pub fn set_tagger(session: Option<Session>) {
 
 /// The armed game's sound calls (framefx/sounds), or None when it has none.
 pub fn set_sounds(uid: i32, sounds: Option<Sounds>) {
-    *SHARED.sounds.lock().unwrap() = sounds.map(|s| (uid, Arc::new(Mutex::new(s))));
+    let table = SHARED.events.lock().unwrap().get(&uid).and_then(|e| e.table.clone());
+    *SHARED.sounds.lock().unwrap() = sounds.map(|mut s| {
+        s.set_table(table);
+        s.set_attached(mono_ns());
+        (uid, Arc::new(Mutex::new(s)))
+    });
     SHARED.sounds_gen.fetch_add(1, Ordering::Release);
+}
+
+/// Where a game's event table is (hentak_scan's, beside its catalog), or None to forget it.
+pub fn set_events(uid: i32, path: Option<std::path::PathBuf>) {
+    {
+        let mut m = SHARED.events.lock().unwrap();
+        match path {
+            Some(path) => {
+                m.insert(uid, Events { path, stamp: None, table: None });
+            }
+            None => {
+                m.remove(&uid);
+            }
+        }
+    }
+    refresh_events();
+}
+
+/// Reads event tables that changed on disk (a scan that finished while its game plays) and hands
+/// them to the game's sound calls.
+fn refresh_events() {
+    let mut changed: Vec<(i32, Option<Arc<EventTable>>)> = Vec::new();
+    for (&uid, e) in SHARED.events.lock().unwrap().iter_mut() {
+        let stamp = std::fs::metadata(&e.path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+        if stamp == e.stamp {
+            continue;
+        }
+        e.stamp = stamp;
+        e.table = stamp.and_then(|_| std::fs::read(&e.path).ok()).and_then(|b| crate::sounds::decode_table(&b)).map(|t| Arc::new(t.1));
+        changed.push((uid, e.table.clone()));
+    }
+    let current = SHARED.sounds.lock().unwrap().clone();
+    if let Some((uid, s)) = current {
+        if let Some((_, table)) = changed.into_iter().find(|c| c.0 == uid) {
+            s.lock().unwrap().set_table(table);
+        }
+    }
 }
 
 pub fn set_catalog(uid: i32, catalog: Option<Catalog>) {
@@ -235,12 +323,12 @@ pub fn dump() -> String {
     let game = match &*SHARED.sounds.lock().unwrap() {
         Some((uid, s)) => {
             let s = s.lock().unwrap();
-            format!("{uid} posts={} named={}", s.read, s.named)
+            format!("{uid} posts={} named={} table={} learnt={}", s.read, s.named, s.table_len(), s.learnt_len())
         }
         None => "off".into(),
     };
     format!(
-        "v3 catalogs [{}] fired={} quieted={} music={} playing: {} | tagger {} kick={} swish={} stream={} quiet={} rules={} music={} late={} | game {} fired={} quiet={} open={}",
+        "v3 catalogs [{}] fired={} quieted={} music={} playing: {} | tagger {} kick={} swish={} stream={} quiet={} rules={} music={} late={} | game {} onset={} placed={} quiet={} open={}",
         uids.join(" "),
         SHARED.fired.load(Ordering::Relaxed),
         SHARED.quieted.load(Ordering::Relaxed),
@@ -248,7 +336,7 @@ pub fn dump() -> String {
         SHARED.music_status.lock().unwrap(),
         if SHARED.tagger.lock().unwrap().is_some() { "on" } else { "off" },
         v[0], v[1], v[2], v[3], v[4], v[5], v[6],
-        game, g[0], g[1], g[2]
+        game, g[0], g[1], g[2], g[3]
     )
 }
 
@@ -404,25 +492,78 @@ pub struct Detector {
     /// their clock (CLOCK_MONOTONIC ns).
     sounds: Option<Arc<Mutex<Sounds>>>,
     anchor_ns: u64,
-    /// The onset the game's calls were last asked about.
-    judged: Option<u64>,
+    /// Whether this track plays the game's hits: the loudest of the game's tracks.
+    pub primary: bool,
+    /// The game's vibrating posts waiting for their sound: post time (CLOCK_MONOTONIC ns), class.
+    waiting: VecDeque<(u64, Class)>,
+    /// From a post to its sound's onset in this track, learnt from the onsets that met their post.
+    latency_ns: u64,
+    /// The loudest game hit lately, dBFS: the top of their range.
+    game_ref_db: f32,
+    /// The loudest onset lately, dB, for learning ids.
+    learn_ref_db: f32,
+    /// Mean square of the audio, slowly: which of a game's tracks is its mix.
+    loudness: f32,
     /// When set, every decided hit: onset ms and verdict (0 fired, 1 quiet, 2 music).
     pub trace: Option<Vec<(u64, usize)>>,
 }
 
-/// How a hit the game's calls name plays.
-fn verdict_for(class: Class) -> Verdict {
+/// A post's sound reaches the track at least this late, and an onset this late is still its own.
+const GAME_LAG_MIN_NS: u64 = 15_000_000;
+const GAME_LAG_MAX_NS: u64 = 320_000_000;
+/// The latency until learnt, and its bounds.
+const GAME_LATENCY_NS: u64 = 120_000_000;
+const GAME_LATENCY_RANGE: (u64, u64) = (40_000_000, 250_000_000);
+/// An onset is put down to the ids posted within this of the latency before it.
+const GAME_LEARN_EARLY_NS: u64 = 70_000_000;
+const GAME_LEARN_LATE_NS: u64 = 90_000_000;
+/// A post plays where its sound should be once its onset is this overdue.
+const GAME_SLACK_NS: u64 = 40_000_000;
+/// Posts this old when taken are a backlog, never played.
+const GAME_STALE_NS: u64 = 300_000_000;
+/// Posts this close together are one hit.
+const GAME_MERGE_NS: u64 = 60_000_000;
+/// A hit's level: its body's peak over this window against the loudest lately, which falls by
+/// GAME_REF_DECAY per second; GAME_RANGE_DB under it is the floor.
+const GAME_PEAK_MS: usize = 40;
+const GAME_RANGE_DB: f32 = 30.0;
+const GAME_REF_DECAY_DB: f32 = 1.5;
+/// Intensity = (floor + (1 - floor) · level^curve) · the class's weight: a quiet sound stays soft,
+/// a loud one goes to the top.
+const GAME_FLOOR: f32 = 0.12;
+const GAME_CURVE: f32 = 1.5;
+
+/// How a class the game named plays, its weight against the others and its sharpness when the
+/// audio gives none.
+fn game_play(class: Class) -> (Play, f32, f32) {
     match class {
-        Class::Gun | Class::Explosion | Class::Impact => Verdict::Hit,
-        Class::Swing => Verdict::Swing,
-        Class::Fire => Verdict::Stream,
-        _ => Verdict::Rules,
+        Class::Explosion => (Play::Blast, 1.0, 0.3),
+        Class::Gun => (Play::Kick, 1.0, 0.9),
+        Class::Impact => (Play::Kick, 0.95, 0.7),
+        Class::Skill => (Play::Kick, 0.9, 0.55),
+        Class::Fire => (Play::Stream, 0.7, 0.2),
+        _ => (Play::Swish, 0.6, 0.3),
     }
 }
 
 impl Detector {
     pub fn new(rate: u32) -> Self {
-        Self { rate, tap: Tap2::new(), classifier: None, tagger: None, asked: None, sounds: None, anchor_ns: 0, judged: None, trace: None }
+        Self {
+            rate,
+            tap: Tap2::new(),
+            classifier: None,
+            tagger: None,
+            asked: None,
+            sounds: None,
+            anchor_ns: 0,
+            primary: true,
+            waiting: VecDeque::new(),
+            latency_ns: GAME_LATENCY_NS,
+            game_ref_db: -60.0,
+            learn_ref_db: -60.0,
+            loudness: 0.0,
+            trace: None,
+        }
     }
 
     /// The game's own sound calls, which settle hits before anything else.
@@ -440,27 +581,111 @@ impl Detector {
         self.anchor_ns != 0 && self.sounds.as_ref().is_some_and(|s| s.lock().unwrap().live(self.anchor_ns))
     }
 
-    /// What the game's calls say about a hit with this onset, `end_ms` being the detector's clock
-    /// at the anchor: (quiet code, verdict), or None to leave it to the tagger and the rules.
-    fn by_game(&mut self, onset_ms: u64, end_ms: u64) -> Option<(usize, Verdict)> {
-        if self.judged == Some(onset_ms) {
-            return None;
+    /// With the game's calls. Each vibrating event it posts plays once: at the first onset its
+    /// sound makes in this track or, when the mix hides that, where its sound should be by now.
+    /// Other onsets stay quiet, but for those beside an event known only by its id, which the
+    /// catalog and the rules decide. Only the game's loudest track plays its events.
+    fn process_game(&mut self, x: &[f32], sens: f32, out: &mut impl Sink) -> [u64; 3] {
+        let mut n = [0u64; 3];
+        let Some(sounds) = self.sounds.clone() else { return n };
+        let rate = self.rate.max(1) as u64;
+        let end_ms = self.tap.now_ms() + x.len() as u64 * 1000 / rate;
+        let anchor = self.anchor_ns;
+        let at = |ms: u64| anchor.saturating_sub(end_ms.saturating_sub(ms) * 1_000_000);
+        self.game_ref_db -= GAME_REF_DECAY_DB * x.len() as f32 / rate as f32;
+        self.learn_ref_db -= GAME_REF_DECAY_DB * x.len() as f32 / rate as f32;
+        if self.primary {
+            let fresh = sounds.lock().unwrap().take_vibrating(anchor.saturating_sub(GAME_STALE_NS));
+            for (t, c) in fresh {
+                match self.waiting.back_mut() {
+                    Some(last) if t < last.0 + GAME_MERGE_NS => {
+                        if c.rank() > last.1.rank() {
+                            last.1 = c;
+                        }
+                    }
+                    _ => self.waiting.push_back((t, c)),
+                }
+            }
+        } else {
+            self.waiting.clear();
         }
-        self.judged = Some(onset_ms);
-        let sounds = self.sounds.as_ref()?;
-        let onset = self.anchor_ns.checked_sub(end_ms.saturating_sub(onset_ms) * 1_000_000)?;
-        let settled = match sounds.lock().unwrap().evidence(onset) {
-            Evidence::Started(c) => Some((0, verdict_for(c))),
-            Evidence::Quiet => Some((1, Verdict::Quiet)),
-            Evidence::Unknown => None,
-        };
-        SHARED.game[match settled {
-            Some((0, _)) => 0,
-            Some(_) => 1,
-            None => 2,
-        }]
-        .fetch_add(1, Ordering::Relaxed);
-        settled
+        self.tap.defer = true;
+        // The game says what plays: a low band that stays up (its BGM's bass) is no rumble.
+        self.tap.bed = true;
+        for chunk in x.chunks((self.rate / 200).max(1) as usize) {
+            self.tap.feed(sens, chunk, self.rate, out);
+            if let Some(cls) = self.classifier.as_mut() {
+                cls.push(chunk);
+            }
+            if let Some(p) = self.tap.pending() {
+                let onset = at(p.onset_ms);
+                if self.primary {
+                    let db = self.tap.body_peak_db(GAME_PEAK_MS);
+                    self.learn_ref_db = self.learn_ref_db.max(db);
+                    let lag = self.latency_ns.saturating_sub(GAME_LEARN_EARLY_NS).max(GAME_LAG_MIN_NS)
+                        ..=(self.latency_ns + GAME_LEARN_LATE_NS).min(GAME_LAG_MAX_NS);
+                    sounds.lock().unwrap().learn(onset, lag, db - self.learn_ref_db);
+                }
+                if let Some(i) = self.waiting.iter().position(|h| onset >= h.0 + GAME_LAG_MIN_NS && onset <= h.0 + GAME_LAG_MAX_NS) {
+                    let (t, class) = self.waiting.remove(i).unwrap();
+                    let lag = onset - t;
+                    self.latency_ns = ((self.latency_ns * 4 + lag) / 5).clamp(GAME_LATENCY_RANGE.0, GAME_LATENCY_RANGE.1);
+                    self.play_game(class, Some(p.sharpness()), lag, p.onset_ms, &mut n, out);
+                    SHARED.game[0].fetch_add(1, Ordering::Relaxed);
+                } else if sounds.lock().unwrap().evidence(onset) == Evidence::Unknown {
+                    let quiet = match self.classifier.as_ref() {
+                        Some(cls) if cls.decided_until() >= p.onset_ms + VERDICT_MS => {
+                            if cls.quiet(p.onset_ms) {
+                                1
+                            } else if cls.music(p.onset_ms) {
+                                2
+                            } else {
+                                0
+                            }
+                        }
+                        Some(_) => continue,
+                        None => 0,
+                    };
+                    SHARED.game[3].fetch_add(1, Ordering::Relaxed);
+                    self.settle(p.onset_ms, quiet, Verdict::Rules, 1.0, &mut n, out);
+                } else {
+                    SHARED.game[2].fetch_add(1, Ordering::Relaxed);
+                    self.settle(p.onset_ms, 1, Verdict::Quiet, 1.0, &mut n, out);
+                }
+            }
+            let now = at(self.tap.now_ms());
+            while self.waiting.front().is_some_and(|h| h.0 + self.latency_ns + GAME_SLACK_NS <= now) {
+                let (t, class) = self.waiting.pop_front().unwrap();
+                let now_ms = self.tap.now_ms();
+                self.play_game(class, None, now - t, now_ms, &mut n, out);
+                SHARED.game[1].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        n
+    }
+
+    /// Plays a hit the game named, as loud as its sound against the game's loudest lately.
+    #[allow(clippy::too_many_arguments)]
+    fn play_game(&mut self, class: Class, sharpness: Option<f32>, lag_ns: u64, at_ms: u64, n: &mut [u64; 3], out: &mut impl Sink) {
+        let (play, weight, sharp) = game_play(class);
+        let db = self.tap.body_peak_db(GAME_PEAK_MS);
+        self.game_ref_db = self.game_ref_db.max(db);
+        let level = (1.0 - (self.game_ref_db - db) / GAME_RANGE_DB).clamp(0.0, 1.0);
+        let intensity = (GAME_FLOOR + (1.0 - GAME_FLOOR) * level.powf(GAME_CURVE)) * weight;
+        self.tap.play(play, intensity, sharpness.unwrap_or(sharp), out);
+        n[0] += 1;
+        if let Some(t) = self.trace.as_mut() {
+            t.push((at_ms, 0));
+        }
+        if SHARED.trace.load(Ordering::Relaxed) {
+            let how = if sharpness.is_some() { "onset" } else { "placed" };
+            log(&format!("game {class:?} {how} +{} ms, {db:.1} dB: {intensity:.2}", lag_ns / 1_000_000));
+        }
+    }
+
+    /// Mean square of the audio over about the last second.
+    pub fn loudness(&self) -> f32 {
+        self.loudness
     }
 
     /// Settles the waiting hit: quiet (1, 2) or as `verdict`.
@@ -500,13 +725,16 @@ impl Detector {
 
     /// Native-rate mono. Returns hits fired, kept quiet as voice or UI, and kept quiet as music.
     pub fn process(&mut self, x: &[f32], sens: f32, out: &mut impl Sink) -> [u64; 3] {
+        let ms2 = x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32;
+        self.loudness += (ms2 - self.loudness) * (x.len() as f32 / self.rate.max(1) as f32).min(1.0);
+        if self.game_live() {
+            return self.process_game(x, sens, out);
+        }
         if self.tagger.is_some() {
             return self.process_tagged(x, sens, out);
         }
-        let game = self.game_live();
-        let end_ms = self.tap.now_ms() + x.len() as u64 * 1000 / self.rate.max(1) as u64;
         let mut n = [0u64; 3];
-        if self.classifier.is_none() && !game {
+        if self.classifier.is_none() {
             self.tap.defer = false;
             self.tap.bed = false;
             self.tap.resolve(true, out);
@@ -527,12 +755,6 @@ impl Detector {
                 }
             }
             let Some(p) = self.tap.pending() else { continue };
-            if game {
-                if let Some((quiet, verdict)) = self.by_game(p.onset_ms, end_ms) {
-                    self.settle(p.onset_ms, quiet, verdict, 1.0, &mut n, out);
-                    continue;
-                }
-            }
             let quiet = match self.classifier.as_ref() {
                 Some(cls) if cls.decided_until() >= p.onset_ms + VERDICT_MS => {
                     if cls.quiet(p.onset_ms) {
@@ -557,8 +779,6 @@ impl Detector {
     fn process_tagged(&mut self, x: &[f32], sens: f32, out: &mut impl Sink) -> [u64; 3] {
         let session = self.tagger.clone().unwrap();
         let per_ms = (self.rate / 1000) as u64;
-        let game = self.game_live();
-        let end_ms = self.tap.now_ms() + x.len() as u64 * 1000 / self.rate.max(1) as u64;
         let mut n = [0u64; 3];
         for chunk in x.chunks((self.rate / 200).max(1) as usize) {
             session.write(chunk);
@@ -566,8 +786,7 @@ impl Detector {
             let end = session.written();
             let fresh = latest.filter(|v| v.end + TAGGER_FRESH_MS * per_ms >= end);
             let burst = fresh.is_some_and(|v| tagger::burst(&v));
-            // The game's calls see every hit, a burst's too.
-            self.tap.defer = game || !burst;
+            self.tap.defer = !burst;
             let heard = fresh.is_some_and(|v| tagger::bed(&v));
             if let Some(cls) = self.classifier.as_mut() {
                 self.tap.bed = heard || cls.music(self.tap.now_ms().saturating_sub(VERDICT_MS));
@@ -578,16 +797,6 @@ impl Detector {
                 self.tap.feed(sens, chunk, self.rate, out);
             }
             let Some(p) = self.tap.pending() else { continue };
-            if game {
-                if let Some((quiet, verdict)) = self.by_game(p.onset_ms, end_ms) {
-                    self.settle(p.onset_ms, quiet, verdict, 1.0, &mut n, out);
-                    continue;
-                }
-                if burst {
-                    self.settle(p.onset_ms, 0, Verdict::Hit, 1.0, &mut n, out);
-                    continue;
-                }
-            }
             let now = self.tap.now_ms();
             let want = end - now.saturating_sub(p.onset_ms + VERDICT_MS).min(end / per_ms) * per_ms;
             if self.asked != Some(p.onset_ms) && now >= p.onset_ms + VERDICT_MS {
@@ -637,8 +846,14 @@ fn worker() {
     let mut buf = vec![0f32; 4096];
     // The one track feeding the tagger: the first 48 kHz track with audio, until it goes away.
     let mut source: Option<usize> = None;
+    let mut pass = 0u32;
     loop {
         std::thread::park_timeout(Duration::from_millis(20));
+        pass = pass.wrapping_add(1);
+        if pass % 100 == 0 {
+            refresh_events();
+            SHARED.trace.store(debug_flag(c"debug.hentak.trace"), Ordering::Relaxed);
+        }
         let taps: Vec<Arc<Tap>> = SHARED.taps.lock().unwrap().clone();
         tracks.retain(|id, _| taps.iter().any(|t| Arc::as_ptr(t) as usize == *id));
         if source.is_some_and(|s| !tracks.contains_key(&s)) {
@@ -650,6 +865,18 @@ fn worker() {
         let sounds = SHARED.sounds.lock().unwrap().clone();
         if let Some((_, s)) = &sounds {
             s.lock().unwrap().poll();
+        }
+        // Each game's loudest track plays its own hits.
+        let mut loudest: HashMap<i32, (usize, f32)> = HashMap::new();
+        for tap in &taps {
+            let id = Arc::as_ptr(tap) as usize;
+            if let Some(tr) = tracks.get(&id) {
+                let l = tr.det.loudness();
+                let e = loudest.entry(tap.uid.load(Ordering::Relaxed)).or_insert((id, l));
+                if l > e.1 {
+                    *e = (id, l);
+                }
+            }
         }
         for tap in &taps {
             let id = Arc::as_ptr(tap) as usize;
@@ -689,6 +916,7 @@ fn worker() {
                 let s = if source == Some(id) { SHARED.tagger.lock().unwrap().clone() } else { None };
                 tr.det.set_tagger(s);
             }
+            tr.det.primary = loudest.get(&uid).is_none_or(|e| e.0 == id);
             let mut out = Out { uid, track: id };
             let mut had = false;
             loop {
@@ -759,12 +987,13 @@ mod tests {
         let t0 = 100 * S;
         let ms = |s: f32| t0 + (s * 1000.0) as u64 * 1_000_000;
         let posts = [
-            (ms(0.0), "Ev_bgm_battle"),
-            (ms(0.42), "Play_Gun_Fire"),        // shot at 0.5: fires
-            (ms(1.42), "Ev_sfx_ui_click"),      // shot at 1.5: quiet
-            (ms(2.42), "Play_Gun_Fire"),        // shot at 2.5: fires
-                                                // shot at 3.5: within the gun's hold, the rules
-                                                // shot at 5.5: nothing new, nothing playing: quiet
+            (ms(0.0), 1, "Ev_bgm_battle"),
+            (ms(0.42), 2, "Play_Gun_Fire"),     // shot at 0.5: fires
+            (ms(1.42), 3, "Ev_sfx_ui_click"),   // shot at 1.5: quiet
+            (ms(2.42), 2, "Play_Gun_Fire"),     // shot at 2.5: fires
+            (ms(3.42), 4, ""),                  // shot at 3.5: an id only, the rules
+            (ms(4.42), 2, "Play_Gun_Fire"),     // no onset: plays where its sound should be
+                                                // shot at 5.5: nothing new: quiet
         ];
         let x = shots(6.0, &[0.5, 1.5, 2.5, 3.5, 5.5]);
         let mut d = Detector::new(RATE);
@@ -783,7 +1012,7 @@ mod tests {
             v
         };
         let (fired, quiet) = (by_shot(false), by_shot(true));
-        assert_eq!(fired, [5, 25, 35], "trace {trace:?}");
+        assert_eq!(fired, [5, 25, 35, 45], "trace {trace:?}");
         assert_eq!(quiet, [15, 55], "trace {trace:?}");
     }
 }

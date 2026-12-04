@@ -73,6 +73,8 @@ pub unsafe extern "C" fn hentak_rs_set_catalog(uid: i32, path: *const c_char) ->
     let catalog = std::fs::read(path).ok().and_then(|b| Catalog::from_bytes(&b));
     let ok = catalog.is_some();
     rt::set_catalog(uid, catalog);
+    // hentak_scan writes the game's event table beside its catalog.
+    rt::set_events(uid, (!path.is_empty()).then(|| std::path::Path::new(path).with_extension("events")));
     ok
 }
 

@@ -8,7 +8,8 @@
 //!
 //! Catalogs (feature `scan`, the `hentak_scan` tool): [`bank`] reads Wwise soundbanks and
 //! packages, [`wwise`] turns their Wwise Vorbis into standard Vorbis packets, [`vorbis`] decodes
-//! them and [`scan`] trains the catalog on the onsets in every sound.
+//! them and [`scan`] trains the catalog on the onsets in every sound. [`hirc`] reads the banks'
+//! hierarchy into an event table, which names the event ids a game's calls ([`sounds`]) carry.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -19,6 +20,8 @@ pub mod catalog;
 pub mod engine;
 pub mod ffi;
 pub mod front;
+#[cfg(feature = "scan")]
+pub mod hirc;
 pub mod mel;
 pub mod model;
 pub mod music;

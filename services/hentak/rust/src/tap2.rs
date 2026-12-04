@@ -74,6 +74,12 @@ const BLAST_GAMMA: f32 = 0.7;
 const HIT_MAX_MS: u32 = 350;
 const BLAST_MAX_MS: u32 = 1200;
 const HIT_END: f32 = 0.03;
+// A hit the game named plays as a punch: its own decay, not the mix's body. Held at the motor's
+// limit for the length of the sound, the drive bottoms the mass and is felt as crackle.
+const GAME_KICK_TAU_MS: f32 = 25.0;
+const GAME_KICK_MAX_MS: u32 = 100;
+const GAME_BLAST_TAU_MS: f32 = 80.0;
+const GAME_BLAST_MAX_MS: u32 = 300;
 const EXPAND: f32 = 1.5; // intensity^EXPAND: soft steps stay soft next to shots
 const RUMBLE_DEPTH: f32 = 0.6;
 const RUMBLE_ATTACK: f32 = 1.0 / 30.0; // per ms
@@ -128,6 +134,18 @@ pub enum Verdict {
     Music,
 }
 
+/// How a hit the game named plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Play {
+    Kick,
+    Blast,
+    Swish,
+    Stream,
+}
+
+/// Milliseconds of body envelope kept for [`Tap2::body_peak_db`].
+const BODY_HISTORY: usize = 128;
+
 /// A hit waiting for a catalog's verdict.
 #[derive(Clone, Copy, Debug)]
 pub struct Pending {
@@ -140,6 +158,12 @@ pub struct Pending {
     low: f32,
     high: f32,
     swish: bool,
+}
+
+impl Pending {
+    pub fn sharpness(&self) -> f32 {
+        self.sharpness
+    }
 }
 
 fn dbfs(x: f32) -> f32 {
@@ -188,6 +212,8 @@ pub struct Tap2 {
     hit_gamma: f32,
     hit_ms: u32,
     hit_max_ms: u32,
+    /// Fixed decay of a named hit, 0 to follow the body.
+    hit_tau_ms: f32,
     /// The hit's envelope so far, falling only.
     hit_env: f32,
     rumble_level: f32,
@@ -222,6 +248,8 @@ pub struct Tap2 {
     weak: Option<(u64, f32, f32, [f32; 3])>,
     pending: Option<Pending>,
     now_ms: u64,
+    /// The body envelope, one value per millisecond, newest at now_ms % BODY_HISTORY.
+    body_history: [f32; BODY_HISTORY],
 }
 
 impl Default for Tap2 {
@@ -273,6 +301,7 @@ impl Tap2 {
             hit_gamma: 1.0,
             hit_ms: 0,
             hit_max_ms: 0,
+            hit_tau_ms: 0.0,
             hit_env: 0.0,
             rumble_level: 0.0,
             recent: std::collections::VecDeque::new(),
@@ -298,6 +327,40 @@ impl Tap2 {
             weak: None,
             pending: None,
             now_ms: 0,
+            body_history: [0.0; BODY_HISTORY],
+        }
+    }
+
+    /// The loudest the body envelope was over the last `ms` milliseconds, in dBFS.
+    pub fn body_peak_db(&self, ms: usize) -> f32 {
+        let n = ms.clamp(1, BODY_HISTORY);
+        let at = (self.now_ms % BODY_HISTORY as u64) as usize;
+        let peak = (0..n).map(|k| self.body_history[(at + BODY_HISTORY - k) % BODY_HISTORY]).fold(0.0, f32::max);
+        dbfs(peak)
+    }
+
+    /// Plays a hit the game named, now, over the waiting onset if any.
+    pub fn play(&mut self, play: Play, intensity: f32, sharpness: f32, sink: &mut impl Sink) {
+        self.pending = None;
+        let intensity = intensity.clamp(0.0, 1.0);
+        match play {
+            Play::Kick => {
+                self.fire(false, intensity, sharpness, sink);
+                self.hit_tau_ms = GAME_KICK_TAU_MS;
+                self.hit_max_ms = GAME_KICK_MAX_MS;
+            }
+            Play::Blast => {
+                self.fire(true, intensity, sharpness, sink);
+                self.hit_tau_ms = GAME_BLAST_TAU_MS;
+                self.hit_max_ms = GAME_BLAST_MAX_MS;
+            }
+            Play::Swish => self.emit(self.now_ms, false, intensity, sharpness, [0.0; 3], true, sink),
+            Play::Stream => {
+                let target = intensity.powf(EXPAND) * STREAM_DEPTH;
+                self.stream_target = self.stream_target.max(target);
+                self.stream_until = self.now_ms + STREAM_HOLD_MS;
+                self.since_event = 0;
+            }
         }
     }
 
@@ -394,6 +457,7 @@ impl Tap2 {
         self.hit_gamma = gamma;
         self.hit_ms = 0;
         self.hit_max_ms = max_ms;
+        self.hit_tau_ms = 0.0;
         self.hit_env = intensity;
     }
 
@@ -506,6 +570,7 @@ impl Tap2 {
 
     /// Once per millisecond.
     fn hop(&mut self, sens: f32, sink: &mut impl Sink) {
+        self.body_history[((self.now_ms + 1) % BODY_HISTORY as u64) as usize] = self.body;
         if self.weak_wait > 0 {
             self.weak_wait -= 1;
             if self.weak_wait == 0 {
@@ -654,7 +719,11 @@ impl Tap2 {
         let mut env = self.rumble_level.max(self.stream_level);
         if self.hit > 0.0 {
             self.hit_ms += 1;
-            let mut h = self.hit * (self.body / self.hit_peak).min(1.0).powf(self.hit_gamma);
+            let mut h = if self.hit_tau_ms > 0.0 {
+                self.hit * (-(self.hit_ms as f32) / self.hit_tau_ms).exp()
+            } else {
+                self.hit * (self.body / self.hit_peak).min(1.0).powf(self.hit_gamma)
+            };
             let fade_from = self.hit_max_ms * 7 / 10;
             if self.hit_ms > fade_from {
                 h *= 1.0 - (self.hit_ms - fade_from) as f32 / (self.hit_max_ms - fade_from) as f32;

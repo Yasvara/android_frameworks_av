@@ -1,12 +1,51 @@
-//! hentak_scan <package> [user]: builds the package's sound catalog from its own files
-//! (/data/media/<user>/Android/{data,obb}/<package>) into /data/misc/hentak/<package>.htc.
-//! Exits at once when the files are unchanged since the last catalog. Started by init when
+//! hentak_scan <package> [user]: builds the package's event table and sound catalog from its own
+//! files (/data/media/<user>/Android/{data,obb}/<package>) into /data/misc/hentak/<package>.events
+//! and .htc. Each is skipped when the files are unchanged since it was made. Started by init when
 //! system_server sets sys.yasvara.hentak.scan=<package>[/<nonce>].
 
 use hentak::catalog::Catalog;
 use std::path::PathBuf;
 
 const OUT: &str = "/data/misc/hentak";
+
+/// Writes `bytes` to `out` through a temporary file, 0640 (group audio, the directory's setgid):
+/// audioserver reads it.
+fn publish(out: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut tmp = out.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o640))?;
+    std::fs::rename(&tmp, out)
+}
+
+/// The event table: quick (bank hierarchies only), so it goes before the catalog.
+fn events(pkg: &str, roots: &[PathBuf]) {
+    let out = PathBuf::from(format!("{OUT}/{pkg}.events"));
+    let previous = std::fs::read(&out).ok().and_then(|b| hentak::sounds::decode_table(&b)).map(|t| t.0);
+    let started = std::time::Instant::now();
+    match hentak::scan::events(roots, previous) {
+        None => log(&format!("{pkg}: events unchanged")),
+        Some((_, entries)) if entries.is_empty() => {
+            let _ = std::fs::remove_file(&out);
+            log(&format!("{pkg}: no events read ({:.1} s)", started.elapsed().as_secs_f32()));
+        }
+        Some((fp, entries)) => {
+            use hentak::sounds::Named;
+            let vibrating = entries.iter().filter(|e| matches!(e.1, Named::Class(c) if c.vibrates())).count();
+            let silent = entries.iter().filter(|e| e.1 == Named::Silent).count();
+            match publish(&out, &hentak::sounds::encode_table(fp, &entries)) {
+                Ok(()) => log(&format!(
+                    "{pkg}: {} events, {vibrating} vibrating, {silent} silent, in {:.1} s",
+                    entries.len(),
+                    started.elapsed().as_secs_f32()
+                )),
+                Err(_) => log(&format!("{pkg}: cannot write {}", out.display())),
+            }
+        }
+    }
+}
 
 fn log(msg: &str) {
     #[cfg(target_os = "android")]
@@ -50,6 +89,7 @@ fn main() {
     };
     let user: u32 = args.get(2).and_then(|u| u.parse().ok()).unwrap_or(0);
     let roots: Vec<PathBuf> = ["data", "obb"].iter().map(|d| PathBuf::from(format!("/data/media/{user}/Android/{d}/{pkg}"))).collect();
+    events(&pkg, &roots);
     let out = PathBuf::from(format!("{OUT}/{pkg}.htc"));
     let previous = std::fs::read(&out).ok().and_then(|b| Catalog::from_bytes(&b)).map(|c| c.fingerprint);
     let started = std::time::Instant::now();
@@ -60,13 +100,7 @@ fn main() {
             let secs = started.elapsed().as_secs_f32();
             match s.catalog {
                 Some(c) => {
-                    let tmp = out.with_extension("tmp");
-                    use std::os::unix::fs::PermissionsExt;
-                    // 0640, group audio (the directory's setgid): audioserver reads it.
-                    let written = std::fs::write(&tmp, c.to_bytes())
-                        .and_then(|_| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o640)))
-                        .and_then(|_| std::fs::rename(&tmp, &out));
-                    if written.is_err() {
+                    if publish(&out, &c.to_bytes()).is_err() {
                         log(&format!("{pkg}: cannot write {}", out.display()));
                         std::process::exit(1);
                     }
