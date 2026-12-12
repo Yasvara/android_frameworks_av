@@ -1,21 +1,21 @@
 //! The control thread. It owns every profile, impulse response and insert record, builds
-//! stages off the audio path and publishes them. Binder threads and audio threads only post
-//! messages to it.
+//! stages off the audio path and publishes them. Structural changes use `SlotShared::publish`,
+//! while in-place parameter tweaks are pushed wait-free via `TripleBuf<RtParams>`.
 
-use crate::config::{self, Plan, Settings};
-use crate::conv::{Convolver, Kernel};
-use crate::engine::{self, Shared, STAGES, STAGE_NAMES};
-use crate::ir::{resample, Store};
-use crate::slot::StageBox;
 use crate::colour::Colour;
+use crate::config::{self, Plan, Settings, MAX_BANDS};
+use crate::conv::{Convolver, Kernel};
 use crate::dyneq::DynEq;
+use crate::engine::{self, RtParams, Shared, STAGES, STAGE_NAMES};
+use crate::ir::{resample, Store};
 use crate::lookahead::LookLimiter;
 use crate::loud::Loud;
 use crate::mbc::Mbc;
+use crate::slot::StageBox;
 use crate::stages::{Bass, Comp, Eq, Limiter, Spatial, Trim};
 use crate::Stage;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -49,6 +49,9 @@ pub fn processing() -> bool {
 
 static TX: OnceLock<Mutex<Sender<Msg>>> = OnceLock::new();
 
+/// Lock-free fallback slots for rate-change notifications from RT audio threads if `TX` is contended.
+static RT_PENDING_RATES: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
 pub fn post(m: Msg) {
     let tx = TX.get_or_init(|| {
         let (tx, rx) = channel::<Msg>();
@@ -62,6 +65,21 @@ pub fn post(m: Msg) {
     });
     if let Ok(tx) = tx.lock() {
         let _ = tx.send(m);
+    }
+}
+
+/// Real-time safe rate notification: never blocks on `TX.lock()`.
+pub fn post_rt_rate(id: u64) {
+    if let Some(tx) = TX.get() {
+        if let Ok(guard) = tx.try_lock() {
+            let _ = guard.send(Msg::Rate(id));
+            return;
+        }
+    }
+    for slot in &RT_PENDING_RATES {
+        if slot.compare_exchange(0, id, Relaxed, Relaxed).is_ok() {
+            break;
+        }
     }
 }
 
@@ -92,8 +110,78 @@ fn value<'a>(kv: &'a str, key: &str) -> Option<&'a str> {
     kv.split(';').find_map(|p| p.strip_prefix(key)?.strip_prefix('='))
 }
 
+/// Returns true when stage `st` can be updated in-place via `TripleBuf` without rebuilding.
+fn can_update_in_place(st: usize, old: &Plan, new: &Plan) -> bool {
+    match st {
+        engine::TRIM => old.trim.is_some() && new.trim.is_some(),
+        engine::CONV => match (&old.conv, &new.conv) {
+            (Some(a), Some(b)) => a.ir == b.ir && a.gen == b.gen,
+            _ => false,
+        },
+        engine::EQ => !old.eq.is_empty() && old.eq.len() == new.eq.len(),
+        engine::DYNEQ => !old.dyneq.is_empty() && old.dyneq.len() == new.dyneq.len(),
+        engine::BASS => old.bass.is_some() && new.bass.is_some(),
+        engine::COLOUR => old.colour.is_some() && new.colour.is_some(),
+        engine::MBC => old.mbc.is_some() && new.mbc.is_some(),
+        engine::COMP => old.comp.is_some() && new.comp.is_some(),
+        engine::SPATIAL => match (&old.spatial, &new.spatial) {
+            (Some(a), Some(b)) => {
+                let a_ext = a.feed > 0.0 && a.xfeed_mode == 1;
+                let b_ext = b.feed > 0.0 && b.xfeed_mode == 1;
+                let a_split = a.low != a.width || a.high != a.width;
+                let b_split = b.low != b.width || b.high != b.width;
+                (!b_ext || a_ext) && (a_split == b_split)
+            }
+            _ => false,
+        },
+        engine::LOUD => old.loud.is_some() && new.loud.is_some(),
+        engine::LIM => match (&old.lim, &new.lim) {
+            (Some(a), Some(b)) => a.lookahead == b.lookahead,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn build_rt_params(plan: &Plan, rate: u32, dirty_mask: u16) -> RtParams {
+    let mut rt = RtParams {
+        rate,
+        bypass_ext: plan.bypass_ext,
+        dirty_mask,
+        trim: plan.trim,
+        conv_mix: plan.conv.as_ref().map(|c| (c.wet, c.dry)),
+        bass: plan.bass,
+        colour: plan.colour,
+        mbc: plan.mbc,
+        comp: plan.comp,
+        spatial: plan.spatial,
+        loud: plan.loud,
+        lim: plan.lim,
+        ..RtParams::default()
+    };
+    let eq_len = plan.eq.len().min(MAX_BANDS);
+    rt.eq[..eq_len].copy_from_slice(&plan.eq[..eq_len]);
+    rt.eq_len = eq_len as u8;
+    let dyn_len = plan.dyneq.len().min(4);
+    rt.dyneq[..dyn_len].copy_from_slice(&plan.dyneq[..dyn_len]);
+    rt.dyneq_len = dyn_len as u8;
+    rt
+}
+
 impl Ctl {
+    fn drain_rt_rates(&mut self) {
+        for slot in &RT_PENDING_RATES {
+            let id = slot.swap(0, Relaxed);
+            if id != 0 {
+                for i in self.ins.iter_mut().filter(|i| i.sh.id == id) {
+                    i.rate = 0;
+                }
+            }
+        }
+    }
+
     pub fn handle(&mut self, m: Msg) {
+        self.drain_rt_rates();
         match m {
             Msg::Params(kv) => {
                 if let Err(e) = self.params(&kv) {
@@ -177,8 +265,8 @@ impl Ctl {
         Some(k)
     }
 
-    // Brings every insert to what its route's profile asks for, touching only the stages
-    // whose parameters changed.
+    // Brings every insert to what its route's profile asks for, updating in-place via TripleBuf
+    // when structurally compatible and rebuilding only when needed.
     fn reconcile(&mut self) {
         for n in 0..self.ins.len() {
             let sh = self.ins[n].sh.clone();
@@ -197,7 +285,9 @@ impl Ctl {
             let plan = config::plan(&settings, fs, sh.may_delay(), &mut |id| gains.get(id).copied().flatten());
             let fresh = self.ins[n].rate != rate;
             let old = if fresh { Plan::default() } else { self.ins[n].applied.clone() };
-            let mut changed = fresh;
+            let mut changed = fresh || (plan.bypass_ext != old.bypass_ext);
+            let mut dirty_mask = 0u16;
+
             for st in 0..STAGES {
                 let same = match st {
                     engine::TRIM => plan.trim == old.trim,
@@ -206,13 +296,19 @@ impl Ctl {
                     engine::DYNEQ => plan.dyneq == old.dyneq,
                     engine::BASS => plan.bass == old.bass,
                     engine::COLOUR => plan.colour == old.colour,
-                    engine::SPATIAL => plan.spatial == old.spatial,
                     engine::MBC => plan.mbc == old.mbc,
                     engine::COMP => plan.comp == old.comp,
+                    engine::SPATIAL => plan.spatial == old.spatial,
                     engine::LOUD => plan.loud == old.loud,
                     _ => plan.lim == old.lim,
                 };
                 if same && !fresh {
+                    continue;
+                }
+                if !fresh && can_update_in_place(st, &old, &plan) {
+                    dirty_mask |= 1u16 << st;
+                    sh.slots[st].mark_param_dirty();
+                    changed = true;
                     continue;
                 }
                 let stage: Option<Box<dyn Stage>> = match st {
@@ -225,9 +321,9 @@ impl Ctl {
                     engine::DYNEQ => (!plan.dyneq.is_empty()).then(|| Box::new(DynEq::new(&plan.dyneq, fs)) as _),
                     engine::BASS => plan.bass.as_ref().map(|p| Box::new(Bass::new(p, fs)) as _),
                     engine::COLOUR => plan.colour.as_ref().map(|p| Box::new(Colour::new(p, fs)) as _),
-                    engine::SPATIAL => plan.spatial.as_ref().map(|p| Box::new(Spatial::new(p, fs)) as _),
                     engine::MBC => plan.mbc.as_ref().map(|p| Box::new(Mbc::new(p, fs)) as _),
                     engine::COMP => plan.comp.as_ref().map(|p| Box::new(Comp::new(p, fs)) as _),
+                    engine::SPATIAL => plan.spatial.as_ref().map(|p| Box::new(Spatial::new(p, fs)) as _),
                     engine::LOUD => plan.loud.as_ref().map(|p| Box::new(Loud::new(p, fs)) as _),
                     _ => plan.lim.as_ref().map(|p| -> Box<dyn Stage> {
                         if p.lookahead > 0 {
@@ -240,8 +336,12 @@ impl Ctl {
                 if fresh && stage.is_none() {
                     continue;
                 }
+                sh.slots[st].clear_param_dirty();
                 sh.slots[st].publish(StageBox { rate, stage });
                 changed = true;
+            }
+            if dirty_mask != 0 || plan.bypass_ext != old.bypass_ext || fresh {
+                sh.params.write(build_rt_params(&plan, rate, dirty_mask));
             }
             sh.latency.store(plan.latency, Relaxed);
             if changed {
@@ -276,9 +376,9 @@ impl Ctl {
                 !p.dyneq.is_empty(),
                 p.bass.is_some(),
                 p.colour.is_some(),
-                p.spatial.is_some(),
                 p.mbc.is_some(),
                 p.comp.is_some(),
+                p.spatial.is_some(),
                 p.loud.is_some(),
                 p.lim.is_some(),
             ];
@@ -342,13 +442,13 @@ mod tests {
         (c, e)
     }
 
-    fn tone(e: &mut Engine, f: f64, calls: usize) -> f64 {
+    fn tone_at(e: &mut Engine, f: f64, fs: f64, calls: usize) -> f64 {
         let mut n = 0usize;
         let mut peak = 0f32;
         for _ in 0..calls {
             let mut b: Vec<f32> = (0..144)
                 .flat_map(|i| {
-                    let v = (0.1 * (2.0 * std::f64::consts::PI * f * (n + i) as f64 / 48000.0).sin()) as f32;
+                    let v = (0.1 * (2.0 * std::f64::consts::PI * f * (n + i) as f64 / fs).sin()) as f32;
                     [v, v]
                 })
                 .collect();
@@ -357,6 +457,10 @@ mod tests {
             peak = b.iter().fold(0f32, |a, v| a.max(v.abs()));
         }
         20.0 * (peak as f64 / 0.1).log10()
+    }
+
+    fn tone(e: &mut Engine, f: f64, calls: usize) -> f64 {
+        tone_at(e, f, 48000.0, calls)
     }
 
     #[test]
@@ -387,6 +491,57 @@ mod tests {
         assert!(e.shared.slots[engine::BASS].has_pending());
         c.handle(Msg::Params("nada_cfg=all|nope:1".into()));
         assert!(c.dump().contains("last_error unknown key"));
+    }
+
+    #[test]
+    fn eq_bypass_ext_is_clickless_and_preserves_settings() {
+        let (mut c, mut e) = rig(31);
+        c.handle(Msg::Params("nada_cfg=spk|on:1|pre.auto:0|eq.on:1|eq.bands:pk/1000/-6/1.4".into()));
+        assert!((tone(&mut e, 1000.0, 200) + 6.0).abs() < 0.05);
+
+        // Engage eq.bypass_ext:1 -> smoothly fades to dry (0 dB) without clearing on/eq.on.
+        c.handle(Msg::Params("nada_cfg=spk|on:1|pre.auto:0|eq.on:1|eq.bands:pk/1000/-6/1.4|eq.bypass_ext:1".into()));
+        let mut ramp = vec![0.5f32; 2 * 180];
+        e.process(&mut ramp, 2);
+        // Smooth transition mid-ramp, then reaches dry 0 dB.
+        assert!(tone(&mut e, 1000.0, 40).abs() < 0.01);
+        assert!(c.dump().contains("stages=eq,lim"));
+
+        // Release eq.bypass_ext:0 -> smoothly returns to -6 dB.
+        c.handle(Msg::Params("nada_cfg=spk|on:1|pre.auto:0|eq.on:1|eq.bands:pk/1000/-6/1.4|eq.bypass_ext:0".into()));
+        assert!((tone(&mut e, 1000.0, 100) + 6.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn full_chain_runs_cleanly_at_all_four_rates() {
+        for rate in [44100u32, 48000, 96000, 192000] {
+            let sh = Arc::new(Shared::new(rate as u64, 40, 1));
+            let mut e = Engine::new(sh.clone());
+            e.set_rate(rate);
+            let mut c = Ctl::default();
+            c.handle(Msg::Add(sh));
+            c.handle(Msg::Route(40, 1));
+            c.handle(Msg::Params(
+                "nada_cfg=spk|on:1|eq.on:1|eq.bands:pk/1000/3/1.2,hs/8000/-2/0.7071|\
+                 dyneq.on:1|bass.on:1|bass.gain:3|bass.harm:40|exc.on:1|tube.on:1|tube.mode:1|\
+                 mbc.on:1|mbc.auto_makeup:1|mbc.adapt_rel:1|comp.on:1|comp.adapt_rel:1|\
+                 xfeed.on:1|xfeed.mode:1|width.on:1|loud.on:1|lim.adapt_rel:1"
+                    .into(),
+            ));
+            let fs = rate as f64;
+            for k in 0..20 {
+                let mut b: Vec<f32> = (0..256)
+                    .flat_map(|i| {
+                        let t = (k * 256 + i) as f64 / fs;
+                        let v = (0.25 * (std::f64::consts::TAU * 440.0 * t).sin()) as f32;
+                        [v, v * 0.8]
+                    })
+                    .collect();
+                e.process(&mut b, 2);
+                assert!(b.iter().all(|v| v.is_finite()), "non-finite at rate={rate}");
+            }
+            assert_eq!(e.shared.tele.nonfinite.load(Relaxed), 0);
+        }
     }
 
     #[test]

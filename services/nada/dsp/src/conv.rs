@@ -8,7 +8,7 @@
 //! so the cost per call stays flat for any call size.
 
 use crate::fft::{Fft, R};
-use crate::{Frame, Stage};
+use crate::{Frame, Stage, StageParam};
 use std::sync::Arc;
 
 pub const P1: usize = 64;
@@ -328,6 +328,13 @@ impl Stage for Convolver {
         for v in [&mut self.x1, &mut self.cur2, &mut self.prev2, &mut self.x2, &mut self.out2, &mut self.next2, &mut self.acc] {
             v.fill(0.0);
         }
+    }
+
+    fn update_params(&mut self, p: &StageParam<'_>) -> bool {
+        let StageParam::Conv { wet, dry } = p else { return false };
+        self.wet = *wet;
+        self.dry = *dry;
+        true
     }
 }
 

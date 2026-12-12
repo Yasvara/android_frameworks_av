@@ -19,17 +19,38 @@ pub mod ir;
 pub mod lookahead;
 pub mod loud;
 pub mod mbc;
+pub mod simd;
 pub mod slot;
 pub mod stages;
 
 /// One stereo frame on the internal bus.
 pub type Frame = [f64; 2];
 
+/// In-place parameter update payload for an active stage.
+pub enum StageParam<'a> {
+    Trim(f64),
+    Conv { wet: f64, dry: f64 },
+    Eq(&'a [biquad::Coef]),
+    DynEq(&'a [dyneq::DynBand], f64),
+    Bass(&'a stages::BassP, f64),
+    Colour(&'a colour::ColourP, f64),
+    Mbc(&'a mbc::MbcP, f64),
+    Comp(&'a stages::CompP, f64),
+    Spatial(&'a stages::SpatialP, f64),
+    Loud(&'a loud::LoudP, f64),
+    Lim(&'a stages::LimP, f64),
+}
+
 /// A processing stage. `process` runs on an audio thread: no allocation, lock or syscall.
 pub trait Stage: Send {
     fn process(&mut self, x: &mut [Frame]);
     /// Clears filter memory; called after a non-finite sample.
     fn reset(&mut self);
+    /// Updates parameters in place without dropping filter history.
+    /// Returns `true` if applied in place, or `false` if a structural rebuild is required.
+    fn update_params(&mut self, _p: &StageParam<'_>) -> bool {
+        false
+    }
 }
 
 #[inline]

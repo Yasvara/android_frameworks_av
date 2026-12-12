@@ -1,9 +1,16 @@
-//! The chain as an audio thread sees it: a fixed row of stage positions run in place on the
-//! caller's buffer.
+//! The chain as an audio thread sees it: a fixed row of 11 stage positions run in place on the
+//! caller's buffer. Zero allocations, zero locks on the real-time audio path.
 
-use crate::slot::{SlotRt, SlotShared};
-use crate::stages::LimStats;
-use crate::Frame;
+use crate::biquad::Coef;
+use crate::colour::ColourP;
+use crate::config::MAX_BANDS;
+use crate::dyneq::DynBand;
+use crate::loud::LoudP;
+use crate::mbc::MbcP;
+use crate::simd::{deinterleave_f32_to_f64, interleave_f64_to_f32};
+use crate::slot::{BypassFader, SlotRt, SlotShared, TripleBuf};
+use crate::stages::{BassP, CompP, LimP, LimStats, SpatialP};
+use crate::{Frame, StageParam};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,13 +21,15 @@ pub const EQ: usize = 2;
 pub const DYNEQ: usize = 3;
 pub const BASS: usize = 4;
 pub const COLOUR: usize = 5;
-pub const SPATIAL: usize = 6;
-pub const MBC: usize = 7;
-pub const COMP: usize = 8;
+pub const MBC: usize = 6;
+pub const COMP: usize = 7;
+pub const SPATIAL: usize = 8;
 pub const LOUD: usize = 9;
 pub const LIM: usize = 10;
 pub const STAGES: usize = 11;
-pub const STAGE_NAMES: [&str; STAGES] = ["trim", "conv", "eq", "dyneq", "bass", "colour", "spatial", "mbc", "comp", "loud", "lim"];
+pub const STAGE_NAMES: [&str; STAGES] = [
+    "trim", "conv", "eq", "dyneq", "bass", "colour", "mbc", "comp", "spatial", "loud", "lim",
+];
 
 const BLOCK: usize = 1024;
 /// Histogram buckets: four per octave of nanoseconds.
@@ -40,6 +49,50 @@ pub fn bucket_top(b: usize) -> u64 {
         return 1u64 << (oct + 1);
     }
     (1u64 << oct) + ((sub as u64 + 1) << (oct - 2))
+}
+
+/// Lock-free `Copy` parameter snapshot published from the control thread via `TripleBuf`.
+#[derive(Clone, Copy)]
+pub struct RtParams {
+    pub rate: u32,
+    pub bypass_ext: bool,
+    pub dirty_mask: u16,
+    pub trim: Option<f64>,
+    pub conv_mix: Option<(f64, f64)>,
+    pub eq: [Coef; MAX_BANDS],
+    pub eq_len: u8,
+    pub dyneq: [DynBand; 4],
+    pub dyneq_len: u8,
+    pub bass: Option<BassP>,
+    pub colour: Option<ColourP>,
+    pub mbc: Option<MbcP>,
+    pub comp: Option<CompP>,
+    pub spatial: Option<SpatialP>,
+    pub loud: Option<LoudP>,
+    pub lim: Option<LimP>,
+}
+
+impl Default for RtParams {
+    fn default() -> Self {
+        RtParams {
+            rate: 0,
+            bypass_ext: false,
+            dirty_mask: 0,
+            trim: None,
+            conv_mix: None,
+            eq: [Coef::UNITY; MAX_BANDS],
+            eq_len: 0,
+            dyneq: [DynBand { f: 1000.0, q: 1.0, threshold: -24.0, range: 0.0, attack_ms: 5.0, release_ms: 120.0 }; 4],
+            dyneq_len: 0,
+            bass: None,
+            colour: None,
+            mbc: None,
+            comp: None,
+            spatial: None,
+            loud: None,
+            lim: None,
+        }
+    }
 }
 
 /// Process-time record of one insert. Written by the audio thread with relaxed stores.
@@ -108,6 +161,8 @@ pub struct Shared {
     /// Sample rate the audio thread runs at; 0 until its first call.
     pub rate: AtomicU32,
     pub slots: [SlotShared; STAGES],
+    /// Wait-free parameter snapshot buffer (bypass_ext + in-place slot parameter updates).
+    pub params: TripleBuf<RtParams>,
     /// Set by the control thread after a publish; cleared by the audio thread when idle.
     pub busy: AtomicBool,
     pub tele: Tele,
@@ -126,6 +181,7 @@ impl Shared {
             kind,
             rate: AtomicU32::new(0),
             slots: Default::default(),
+            params: TripleBuf::default(),
             busy: AtomicBool::new(false),
             tele: Tele::default(),
             lim: Arc::new(LimStats::default()),
@@ -162,6 +218,8 @@ pub struct Engine {
     slots: [SlotRt; STAGES],
     bus: Vec<Frame>,
     scratch: Vec<Frame>,
+    dry_buf: Vec<Frame>,
+    bypass_fader: BypassFader,
     late_run: u32,
     /// Track gain undone around the level-dependent stages, as last applied.
     level: f64,
@@ -208,43 +266,122 @@ impl Engine {
             slots: Default::default(),
             bus: vec![[0.0; 2]; BLOCK],
             scratch: vec![[0.0; 2]; BLOCK],
+            dry_buf: vec![[0.0; 2]; BLOCK],
+            bypass_fader: BypassFader::default(),
             late_run: 0,
             level: 1.0,
         }
     }
 
-    /// A new sample rate: stages built for the old one are dropped. Returns true when the
-    /// control thread must be told. Not real-time safe; the mixer is reconfiguring anyway.
+    /// Records a new sample rate without freeing or locking on the audio thread.
+    /// Old-rate stages are ignored automatically and retired by the control thread.
     pub fn set_rate(&mut self, rate: u32) -> bool {
         if rate == self.rate {
             return false;
         }
         self.rate = rate;
+        self.bypass_fader.set_rate(rate);
         self.shared.rate.store(rate, SeqCst);
-        self.slots.iter_mut().for_each(SlotRt::clear);
         true
+    }
+
+    #[inline]
+    fn apply_rt_params(&mut self, p: &RtParams) {
+        self.bypass_fader.set_bypass(p.bypass_ext);
+        if p.rate != self.rate || p.dirty_mask == 0 {
+            return;
+        }
+        let fs = self.rate as f64;
+        for st in 0..STAGES {
+            if (p.dirty_mask & (1u16 << st)) == 0 {
+                continue;
+            }
+            self.shared.slots[st].clear_param_dirty();
+            match st {
+                TRIM => {
+                    if let Some(g) = p.trim {
+                        self.slots[st].update_params(self.rate, &StageParam::Trim(g));
+                    }
+                }
+                CONV => {
+                    if let Some((wet, dry)) = p.conv_mix {
+                        self.slots[st].update_params(self.rate, &StageParam::Conv { wet, dry });
+                    }
+                }
+                EQ => {
+                    let slice = &p.eq[..p.eq_len as usize];
+                    self.slots[st].update_params(self.rate, &StageParam::Eq(slice));
+                }
+                DYNEQ => {
+                    let slice = &p.dyneq[..p.dyneq_len as usize];
+                    self.slots[st].update_params(self.rate, &StageParam::DynEq(slice, fs));
+                }
+                BASS => {
+                    if let Some(bp) = &p.bass {
+                        self.slots[st].update_params(self.rate, &StageParam::Bass(bp, fs));
+                    }
+                }
+                COLOUR => {
+                    if let Some(cp) = &p.colour {
+                        self.slots[st].update_params(self.rate, &StageParam::Colour(cp, fs));
+                    }
+                }
+                MBC => {
+                    if let Some(mp) = &p.mbc {
+                        self.slots[st].update_params(self.rate, &StageParam::Mbc(mp, fs));
+                    }
+                }
+                COMP => {
+                    if let Some(cp) = &p.comp {
+                        self.slots[st].update_params(self.rate, &StageParam::Comp(cp, fs));
+                    }
+                }
+                SPATIAL => {
+                    if let Some(sp) = &p.spatial {
+                        self.slots[st].update_params(self.rate, &StageParam::Spatial(sp, fs));
+                    }
+                }
+                LOUD => {
+                    if let Some(lp) = &p.loud {
+                        self.slots[st].update_params(self.rate, &StageParam::Loud(lp, fs));
+                    }
+                }
+                LIM => {
+                    if let Some(lp) = &p.lim {
+                        self.slots[st].update_params(self.rate, &StageParam::Lim(lp, fs));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Processes `frames` interleaved frames of `ch` channels in place. With every stage off
     /// this returns after one atomic load and the buffer is untouched.
     #[inline]
     pub fn process(&mut self, buf: &mut [f32], ch: usize) {
-        let sh = &*self.shared;
-        if !sh.busy.load(Relaxed) {
+        if !self.shared.busy.load(Relaxed) {
             return;
         }
         let rate = self.rate;
         let fade = rate / 50;
         let mut live = false;
-        for (rt, s) in self.slots.iter_mut().zip(sh.slots.iter()) {
-            rt.poll(s, fade);
-            live |= rt.live(rate);
+        for st in 0..STAGES {
+            self.slots[st].poll(&self.shared.slots[st], fade);
+            live |= self.slots[st].live(rate);
         }
+        if let Some(p) = self.shared.params.read() {
+            self.apply_rt_params(&p);
+        }
+        let sh = &*self.shared;
         if !live {
             sh.busy.store(false, SeqCst);
             if sh.slots.iter().any(SlotShared::has_pending) {
                 sh.busy.store(true, SeqCst);
             }
+            return;
+        }
+        if self.bypass_fader.is_bypassed() {
             return;
         }
         let t0 = Instant::now();
@@ -257,18 +394,14 @@ impl Engine {
         let (from, to) = (self.level, sh.level());
         let undo = dynamic && (from != 1.0 || to != 1.0);
         self.level = to;
+        let need_dry = !self.bypass_fader.is_active_full();
         let mut done = 0usize;
         for part in buf.chunks_mut(BLOCK * ch) {
             let n = part.len() / ch;
             let bus = &mut self.bus[..n];
-            if ch == 1 {
-                for (b, s) in bus.iter_mut().zip(part.iter()) {
-                    *b = [*s as f64, *s as f64];
-                }
-            } else {
-                for (b, s) in bus.iter_mut().zip(part.chunks_exact(ch)) {
-                    *b = [s[0] as f64, s[1] as f64];
-                }
+            deinterleave_f32_to_f64(part, ch, bus);
+            if need_dry {
+                self.dry_buf[..n].copy_from_slice(bus);
             }
             for (st, (rt, s)) in self.slots.iter_mut().zip(sh.slots.iter()).enumerate() {
                 if undo && st == DYNEQ {
@@ -279,24 +412,18 @@ impl Engine {
                     ramp(bus, done, frames, from, to, false);
                 }
             }
+            if need_dry {
+                self.bypass_fader.apply(bus, &self.dry_buf[..n]);
+            }
             done += n;
-            let last = bus[n - 1];
-            if !(last[0].is_finite() && last[1].is_finite()) {
+            // Full-block finite guard: scan ALL `n` frames, never just the last frame.
+            if bus.iter().any(|f| !(f[0].is_finite() && f[1].is_finite())) {
                 // Filter memory is poisoned: clear it and give silence for this block.
                 self.slots.iter_mut().for_each(|rt| rt.reset(rate));
                 bus.fill([0.0; 2]);
                 sh.tele.nonfinite.fetch_add(1, Relaxed);
             }
-            if ch == 1 {
-                for (b, s) in bus.iter().zip(part.iter_mut()) {
-                    *s = b[0] as f32;
-                }
-            } else {
-                for (b, s) in bus.iter().zip(part.chunks_exact_mut(ch)) {
-                    s[0] = b[0] as f32;
-                    s[1] = b[1] as f32;
-                }
-            }
+            interleave_f64_to_f32(bus, ch, part);
         }
         drop(ftz);
         let ns = t0.elapsed().as_nanos() as u64;
@@ -308,12 +435,13 @@ impl Engine {
         if ns > t.ns_max.load(Relaxed) as u64 {
             t.ns_max.store(ns.min(u32::MAX as u64) as u32, Relaxed);
         }
-        // More than half the period, three calls running: shed the convolver.
+        // More than half the period, three calls running: clickless 5 ms fade-out shed of CONV.
         let period = frames as u64 * 1_000_000_000 / rate.max(1) as u64;
         if ns * 2 > period {
             t.late.fetch_add(1, Relaxed);
             self.late_run += 1;
-            if self.late_run >= 3 && self.slots[CONV].kill(&sh.slots[CONV]) {
+            let shed_fade = (rate as f64 * 0.005).round().max(1.0) as u32;
+            if self.late_run >= 3 && self.slots[CONV].fade_out(&sh.slots[CONV], shed_fade) {
                 t.overload.store(true, Relaxed);
                 self.late_run = 0;
             }
@@ -432,7 +560,15 @@ mod tests {
     #[test]
     fn level_dependent_stages_ignore_the_volume() {
         use crate::stages::{Comp, CompP};
-        let cp = CompP { threshold: -18.0, ratio: 4.0, attack_ms: 5.0, release_ms: 100.0, makeup: 0.0 };
+        let cp = CompP {
+            threshold: -18.0,
+            ratio: 4.0,
+            attack_ms: 5.0,
+            release_ms: 100.0,
+            makeup: 0.0,
+            auto_makeup: false,
+            adapt_rel: false,
+        };
         let run = |vol: f32, tell: bool| -> Vec<f32> {
             let mut e = eng();
             e.shared.slots[COMP].publish(StageBox { rate: 48000, stage: Some(Box::new(Comp::new(&cp, 48000.0))) });
@@ -458,6 +594,48 @@ mod tests {
         let blind = run(0.05, false);
         let peak = |v: &[f32]| v.iter().fold(0f32, |m, x| m.max(x.abs()));
         assert!(peak(&blind) > 0.0249 && peak(&quiet) < 0.02);
+    }
+
+    #[test]
+    fn full_block_nan_inf_detection_mid_buffer() {
+        let mut e = eng();
+        e.shared.slots[TRIM].publish(StageBox { rate: 48000, stage: Some(Box::new(Trim(1.0))) });
+        e.shared.wake();
+        // Prime past fade.
+        let mut warm = vec![0.1f32; 2 * 1024];
+        e.process(&mut warm, 2);
+        // Inject NaN strictly in the middle of the block (last frame is finite!).
+        let mut buf = vec![0.2f32; 2 * 256];
+        buf[2 * 100] = f32::NAN;
+        e.process(&mut buf, 2);
+        assert!(buf.iter().all(|&v| v == 0.0));
+        assert_eq!(e.shared.tele.nonfinite.load(Relaxed), 1);
+
+        // Inject +Inf mid-buffer as well.
+        let mut buf2 = vec![0.2f32; 2 * 256];
+        buf2[2 * 50 + 1] = f32::INFINITY;
+        e.process(&mut buf2, 2);
+        assert!(buf2.iter().all(|&v| v == 0.0));
+        assert_eq!(e.shared.tele.nonfinite.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn chain_order_matches_specification() {
+        assert_eq!(
+            STAGE_NAMES,
+            ["trim", "conv", "eq", "dyneq", "bass", "colour", "mbc", "comp", "spatial", "loud", "lim"]
+        );
+        assert_eq!(TRIM, 0);
+        assert_eq!(CONV, 1);
+        assert_eq!(EQ, 2);
+        assert_eq!(DYNEQ, 3);
+        assert_eq!(BASS, 4);
+        assert_eq!(COLOUR, 5);
+        assert_eq!(MBC, 6);
+        assert_eq!(COMP, 7);
+        assert_eq!(SPATIAL, 8);
+        assert_eq!(LOUD, 9);
+        assert_eq!(LIM, 10);
     }
 
     #[test]

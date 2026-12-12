@@ -29,7 +29,7 @@ pub unsafe extern "C" fn nada_insert_free(e: *mut Engine) {
 }
 
 /// The mix thread: `frames` interleaved float frames of `channels` channels, in place.
-/// Real-time safe except on the first call and on a sample-rate change.
+/// Real-time safe: never allocates, frees, or blocks on a mutex.
 ///
 /// # Safety
 /// `e` is live and used by this thread only; `buf` holds `frames * channels` floats.
@@ -41,7 +41,7 @@ pub unsafe extern "C" fn nada_insert_process(e: *mut Engine, buf: *mut f32, fram
     // SAFETY: the caller's contract.
     let e = unsafe { &mut *e };
     if e.set_rate(rate) {
-        ctl::post(Msg::Rate(e.shared.id));
+        ctl::post_rt_rate(e.shared.id);
     }
     // SAFETY: the caller's contract.
     let buf = unsafe { std::slice::from_raw_parts_mut(buf, frames * channels as usize) };

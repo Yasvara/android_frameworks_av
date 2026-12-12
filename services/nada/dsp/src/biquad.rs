@@ -1,7 +1,7 @@
 //! Second-order sections: design and stereo processing in f64.
 
 use crate::Frame;
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Coef {
@@ -47,10 +47,23 @@ impl Coef {
 pub fn design(kind: Kind, fs: f64, f0: f64, gain_db: f64, q: f64) -> Coef {
     let f0 = f0.clamp(1.0, 0.49 * fs);
     let q = q.clamp(0.05, 40.0);
-    if kind == Kind::Peak {
-        if let Some(c) = matched_peak(fs, f0, gain_db, q) {
-            return c;
+    match kind {
+        Kind::Peak => {
+            if let Some(c) = matched_peak(fs, f0, gain_db, q) {
+                return c;
+            }
         }
+        Kind::HighShelf if (q - FRAC_1_SQRT_2).abs() < 1e-2 => {
+            if let Some(c) = matched_high_shelf(fs, f0, gain_db) {
+                return c;
+            }
+        }
+        Kind::LowShelf if (q - FRAC_1_SQRT_2).abs() < 1e-2 => {
+            if let Some(c) = matched_low_shelf(fs, f0, gain_db) {
+                return c;
+            }
+        }
+        _ => {}
     }
     rbj(kind, fs, f0, gain_db, q)
 }
@@ -134,8 +147,11 @@ pub fn rbj(kind: Kind, fs: f64, f0: f64, gain_db: f64, q: f64) -> Coef {
 }
 
 /// Peaking section whose response follows the analogue prototype up to Nyquist instead of
-/// narrowing near it (Vicanek, "Matched Second Order Digital Filters", 2016).
-fn matched_peak(fs: f64, f0: f64, gain_db: f64, q: f64) -> Option<Coef> {
+/// narrowing near it (Vicanek, "Matched Second Order Digital Filters").
+pub fn matched_peak(fs: f64, f0: f64, gain_db: f64, q: f64) -> Option<Coef> {
+    if gain_db.abs() < 1e-6 {
+        return Some(Coef::UNITY);
+    }
     let a = 10f64.powf(gain_db / 40.0);
     let g = a * a;
     let w0 = 2.0 * PI * f0 / fs;
@@ -144,7 +160,11 @@ fn matched_peak(fs: f64, f0: f64, gain_db: f64, q: f64) -> Option<Coef> {
     let a1 = if qp <= 1.0 {
         -2.0 * (-qp * w0).exp() * ((1.0 - qp * qp).sqrt() * w0).cos()
     } else {
-        -2.0 * (-qp * w0).exp() * ((qp * qp - 1.0).sqrt() * w0).cosh()
+        let arg = (qp * qp - 1.0).sqrt() * w0;
+        if arg > 700.0 {
+            return None;
+        }
+        -2.0 * (-qp * w0).exp() * arg.cosh()
     };
     let a2 = (-2.0 * qp * w0).exp();
     let aa0 = (1.0 + a1 + a2).powi(2);
@@ -158,19 +178,106 @@ fn matched_peak(fs: f64, f0: f64, gain_db: f64, q: f64) -> Option<Coef> {
     let bb0 = aa0;
     let bb2 = (r1 - r2 * p1 - bb0) / (4.0 * p1 * p1);
     let bb1 = r2 + bb0 + 4.0 * (p1 - p0) * bb2;
-    if bb1 < 0.0 {
+    if bb1 < 0.0 || !bb1.is_finite() {
         return None;
     }
     let w = 0.5 * (bb0.sqrt() + bb1.sqrt());
     let d = w * w + bb2;
-    if d < 0.0 {
+    if d < 0.0 || !d.is_finite() {
         return None;
     }
     let b0 = 0.5 * (w + d.sqrt());
+    if b0 == 0.0 || !b0.is_finite() {
+        return None;
+    }
     let b1 = 0.5 * (bb0.sqrt() - bb1.sqrt());
     let b2 = -bb2 / (4.0 * b0);
     let c = Coef { b0, b1, b2, a1, a2 };
-    (c.stable() && [b0, b1, b2].iter().all(|v| v.is_finite())).then_some(c)
+    (c.stable() && [b0, b1, b2, a1, a2].iter().all(|v| v.is_finite())).then_some(c)
+}
+
+/// Vicanek (2025) matched 2-pole Butterworth high-shelf filter (`Q = 1/sqrt(2)`).
+pub fn matched_high_shelf(fs: f64, f0: f64, gain_db: f64) -> Option<Coef> {
+    if gain_db.abs() < 1e-6 {
+        return Some(Coef::UNITY);
+    }
+    let g = 10f64.powf(gain_db / 20.0);
+    matched_shelf_core(f0 / (0.5 * fs), g, 1.0)
+}
+
+/// Vicanek (2025) matched 2-pole Butterworth low-shelf filter (`Q = 1/sqrt(2)`).
+pub fn matched_low_shelf(fs: f64, f0: f64, gain_db: f64) -> Option<Coef> {
+    if gain_db.abs() < 1e-6 {
+        return Some(Coef::UNITY);
+    }
+    let gain = 10f64.powf(gain_db / 20.0);
+    matched_shelf_core(f0 / (0.5 * fs), 1.0 / gain, gain)
+}
+
+/// Shared Vicanek (2025) matched 2-pole shelving solver.
+/// `fc` is `f0 / (fs / 2)`, `g` is the high-frequency shelf ratio, `b_scale` is `1.0` for high shelf
+/// and `original_gain` (`1/g`) for low shelf.
+fn matched_shelf_core(fc: f64, g: f64, b_scale: f64) -> Option<Coef> {
+    let invg = 1.0 / g;
+    let fc2 = fc * fc;
+    let fc4 = fc2 * fc2;
+    let hny = (fc4 + g) / (fc4 + invg);
+
+    let f1 = fc / (0.160 + 1.543 * fc2).sqrt();
+    let f14 = f1.powi(4);
+    let h1 = (fc4 + f14 * g) / (fc4 + f14 * invg);
+    let phi1 = (FRAC_PI_2 * f1).sin().powi(2);
+
+    let f2 = fc / (0.947 + 3.806 * fc2).sqrt();
+    let f24 = f2.powi(4);
+    let h2 = (fc4 + f24 * g) / (fc4 + f24 * invg);
+    let phi2 = (FRAC_PI_2 * f2).sin().powi(2);
+
+    let d1 = (h1 - 1.0) * (1.0 - phi1);
+    let c11 = -phi1 * d1;
+    let c12 = phi1 * phi1 * (hny - h1);
+
+    let d2 = (h2 - 1.0) * (1.0 - phi2);
+    let c21 = -phi2 * d2;
+    let c22 = phi2 * phi2 * (hny - h2);
+
+    let det = c11 * c22 - c12 * c21;
+    if det == 0.0 || c12 == 0.0 || !det.is_finite() {
+        return None;
+    }
+    let alfa1 = (c22 * d1 - c12 * d2) / det;
+    let aa1 = (d1 - c11 * alfa1) / c12;
+    let bb1 = hny * aa1;
+    if aa1 < 0.0 || bb1 < 0.0 || !aa1.is_finite() || !bb1.is_finite() {
+        return None;
+    }
+
+    let aa2 = 0.25 * (alfa1 - aa1);
+    let bb2 = 0.25 * (alfa1 - bb1);
+
+    let v = 0.5 * (1.0 + aa1.sqrt());
+    let w = 0.5 * (1.0 + bb1.sqrt());
+    let da = v * v + aa2;
+    let db = w * w + bb2;
+    if da < 0.0 || db < 0.0 || !da.is_finite() || !db.is_finite() {
+        return None;
+    }
+
+    let a0 = 0.5 * (v + da.sqrt());
+    let b0_raw = 0.5 * (w + db.sqrt());
+    if a0 == 0.0 || b0_raw == 0.0 || !a0.is_finite() || !b0_raw.is_finite() {
+        return None;
+    }
+    let inva0 = 1.0 / a0;
+    let a1 = (1.0 - v) * inva0;
+    let a2 = -0.25 * aa2 * inva0 * inva0;
+    let scale = b_scale * inva0;
+    let b0 = b0_raw * scale;
+    let b1 = (1.0 - w) * scale;
+    let b2 = (-0.25 * bb2 / b0_raw) * scale;
+
+    let c = Coef { b0, b1, b2, a1, a2 };
+    (c.stable() && [b0, b1, b2, a1, a2].iter().all(|x| x.is_finite())).then_some(c)
 }
 
 /// Magnitude of the analogue peaking prototype at `f`, for tests and the fit display.
@@ -262,10 +369,10 @@ mod tests {
         let fs = 48000.0;
         for (k, f0, g, q) in [
             (Kind::Peak, 1000.0, 6.0, 1.4),
-            (Kind::LowShelf, 100.0, 5.0, 0.707),
-            (Kind::HighShelf, 8000.0, -4.0, 0.707),
-            (Kind::LowPass, 5000.0, 0.0, 0.707),
-            (Kind::HighPass, 60.0, 0.0, 0.707),
+            (Kind::LowShelf, 100.0, 5.0, FRAC_1_SQRT_2),
+            (Kind::HighShelf, 8000.0, -4.0, FRAC_1_SQRT_2),
+            (Kind::LowPass, 5000.0, 0.0, FRAC_1_SQRT_2),
+            (Kind::HighPass, 60.0, 0.0, FRAC_1_SQRT_2),
         ] {
             let c = design(k, fs, f0, g, q);
             assert!(c.stable());
@@ -300,6 +407,41 @@ mod tests {
             assert!((to(m.mag(2.0 * PI * f0 / fs)) - g).abs() < 0.01);
             assert!((m.mag(0.0) - 1.0).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn matched_shelves_and_singularity_guards() {
+        // Zero-gain short-circuit returns exact UNITY.
+        assert_eq!(design(Kind::Peak, 48000.0, 1000.0, 0.0, 1.0), Coef::UNITY);
+        assert_eq!(design(Kind::HighShelf, 48000.0, 8000.0, 0.0, FRAC_1_SQRT_2), Coef::UNITY);
+        assert_eq!(design(Kind::LowShelf, 48000.0, 100.0, 1e-7, FRAC_1_SQRT_2), Coef::UNITY);
+
+        // Extreme low-corner tiny-gain at 192 kHz must not false-trigger a det threshold.
+        for kind in [Kind::LowShelf, Kind::HighShelf, Kind::Peak] {
+            let c = design(kind, 192000.0, 20.0, 1e-5, FRAC_1_SQRT_2);
+            assert!(c.stable() && c.b0.is_finite() && c.a1.is_finite() && c.a2.is_finite());
+        }
+
+        // HighShelf near Nyquist matches analog much better than RBJ.
+        let hs = matched_high_shelf(48000.0, 12000.0, 10.0).expect("matched high shelf");
+        assert!(hs.stable());
+        assert!((hs.mag(0.0) - 1.0).abs() < 1e-9);
+        let hs_mid = to(hs.mag(2.0 * PI * 12000.0 / 48000.0));
+        assert!((hs_mid - 5.0).abs() < 0.25, "hs mid {hs_mid}");
+
+        // LowShelf DC gain equals requested shelf gain, Nyquist close to unity.
+        let ls = matched_low_shelf(48000.0, 200.0, 8.0).expect("matched low shelf");
+        assert!(ls.stable());
+        assert!((to(ls.mag(0.0)) - 8.0).abs() < 1e-6);
+        assert!((to(ls.mag(PI)) - 0.0).abs() < 0.05);
+
+        // Arbitrary non-Butterworth Q falls back cleanly to RBJ.
+        let arb = design(Kind::HighShelf, 48000.0, 4000.0, 6.0, 1.5);
+        assert_eq!(arb, rbj(Kind::HighShelf, 48000.0, 4000.0, 6.0, 1.5));
+
+        // High-damping cosh guard does not produce NaN/Inf.
+        let extreme = design(Kind::Peak, 48000.0, 20000.0, -24.0, 0.05);
+        assert!(extreme.stable() && extreme.b0.is_finite() && extreme.a1.is_finite());
     }
 
     #[test]

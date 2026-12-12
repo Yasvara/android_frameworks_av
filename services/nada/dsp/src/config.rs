@@ -12,6 +12,7 @@ use crate::loud::LoudP;
 use crate::mbc::MbcP;
 use crate::stages::{BassP, CompP, LimP, SpatialP};
 use crate::{db, to_db};
+use std::f64::consts::FRAC_1_SQRT_2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ty {
@@ -57,7 +58,7 @@ const fn t(key: &'static str, group: &'static str, ty: Ty, title: &'static str) 
     Param { key, group, ty, min: 0.0, max: 0.0, step: 0.0, def: 0.0, unit: "", title }
 }
 
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Delay a mix point that may hold audio back gives the chain, in ms. Constant while the
 /// chain is active, so stages turning on and off never move the timestamps.
@@ -86,11 +87,11 @@ pub const GROUPS: &[Group] = &[
     g("dyneq", "Dynamic equaliser", "dynamics", "A band moves only while it is loud: tames harsh highs or boomy bass in loud passages and leaves quiet ones alone."),
     g("bass", "Bass", "tone", "A low shelf boost, and psychoacoustic bass for small speakers: overtones of the bass the speaker cannot play, so the ear still hears it. With a speaker limit set, the unplayable fundamental is removed. The overtones add colour."),
     g("exc", "Exciter", "colour", "Adds harmonics above the corner: brighter and more present, not more accurate. Music output only; games are not delayed by it."),
-    g("tube", "Tube", "colour", "Asymmetric saturation like a triode, at 4x the sample rate so nothing folds back. Warmth, not fidelity. Music output only."),
+    g("tube", "Tube", "colour", "Asymmetric saturation like a triode, oversampled so nothing folds back. Warmth or Drive mode. Music output only."),
+    g("mbc", "Multiband compressor", "dynamics", "Three bands, each compressed only when it alone is loud: loud bass no longer pushes the voice down. Louder small speakers, less dynamic range."),
+    g("comp", "Compressor", "dynamics", "Narrows the loudness range. Leave off for the most faithful sound; useful at night or in noise."),
     g("xfeed", "Crossfeed", "spatial", "For headphones: blends a little of each side into the other, as speakers in a room do. Less fatigue on hard-panned recordings."),
     g("width", "Stereo width", "spatial", "Mid/side balance in three bands: above 100 % wider, below narrower, 0 % mono. Keeping the bass at 100 % or less avoids a hollow low end."),
-    g("mbc", "Multiband compressor", "dynamics", "Three bands, each compressed only when it alone is loud: loud bass no longer pushes the voice down. Louder small speakers, less dynamic range. The crossovers turn the phase even when nothing is compressed."),
-    g("comp", "Compressor", "dynamics", "Narrows the loudness range. Leave off for the most faithful sound; useful at night or in noise."),
     g("loud", "Loudness levelling", "dynamics", "Slowly brings every app and track to one loudness (BS.1770 meter, LUFS). Holds during silence, so noise is never pulled up."),
     g("out", "Output", "output", "Output gain, then a limiter that leaves the signal untouched below the ceiling. On music output it reads peaks between samples too."),
 ];
@@ -140,15 +141,7 @@ pub const SCHEMA: &[Param] = &[
     n("exc.freq", "exc", 1000.0, 10000.0, 100.0, 3000.0, "Hz", "Corner"),
     b("tube.on", "tube", false, "Tube"),
     n("tube.drive", "tube", 0.0, 100.0, 1.0, 30.0, "%", "Drive"),
-    b("xfeed.on", "xfeed", false, "Crossfeed"),
-    n("xfeed.level", "xfeed", 1.0, 12.0, 0.5, 4.5, "dB", "Level"),
-    n("xfeed.freq", "xfeed", 400.0, 1200.0, 50.0, 700.0, "Hz", "Corner"),
-    b("width.on", "width", false, "Stereo width"),
-    n("width.amount", "width", 0.0, 200.0, 5.0, 120.0, "%", "Width, middle band"),
-    n("width.low", "width", 0.0, 200.0, 5.0, 100.0, "%", "Width, bass"),
-    n("width.high", "width", 0.0, 200.0, 5.0, 120.0, "%", "Width, treble"),
-    n("width.xlow", "width", 60.0, 500.0, 10.0, 150.0, "Hz", "Bass up to"),
-    n("width.xhigh", "width", 1000.0, 12000.0, 100.0, 4000.0, "Hz", "Treble from"),
+    n("tube.mode", "tube", 0.0, 1.0, 1.0, 0.0, "", "Mode (0 Warmth / 1 Drive)"),
     b("mbc.on", "mbc", false, "Multiband compressor"),
     n("mbc.xlow", "mbc", 60.0, 1000.0, 10.0, 200.0, "Hz", "Low band up to"),
     n("mbc.xhigh", "mbc", 1000.0, 10000.0, 100.0, 4000.0, "Hz", "High band from"),
@@ -157,12 +150,26 @@ pub const SCHEMA: &[Param] = &[
     n("mbc.attack", "mbc", 0.5, 100.0, 0.5, 10.0, "ms", "Attack (middle band)"),
     n("mbc.release", "mbc", 20.0, 1000.0, 5.0, 150.0, "ms", "Release (middle band)"),
     n("mbc.makeup", "mbc", 0.0, 12.0, 0.5, 0.0, "dB", "Make-up gain"),
+    b("mbc.auto_makeup", "mbc", false, "Auto make-up"),
+    b("mbc.adapt_rel", "mbc", false, "Adaptive release"),
     b("comp.on", "comp", false, "Compressor"),
     n("comp.threshold", "comp", -50.0, 0.0, 0.5, -24.0, "dB", "Threshold"),
     n("comp.ratio", "comp", 1.0, 20.0, 0.1, 2.0, ":1", "Ratio"),
     n("comp.attack", "comp", 0.1, 100.0, 0.1, 20.0, "ms", "Attack"),
     n("comp.release", "comp", 10.0, 1000.0, 5.0, 200.0, "ms", "Release"),
     n("comp.makeup", "comp", 0.0, 18.0, 0.5, 0.0, "dB", "Make-up gain"),
+    b("comp.auto_makeup", "comp", false, "Auto make-up"),
+    b("comp.adapt_rel", "comp", false, "Adaptive release"),
+    b("xfeed.on", "xfeed", false, "Crossfeed"),
+    n("xfeed.level", "xfeed", 1.0, 12.0, 0.5, 4.5, "dB", "Level"),
+    n("xfeed.freq", "xfeed", 400.0, 1200.0, 50.0, 700.0, "Hz", "Corner"),
+    n("xfeed.mode", "xfeed", 0.0, 1.0, 1.0, 0.0, "", "Mode (0 Studio / 1 Externalize)"),
+    b("width.on", "width", false, "Stereo width"),
+    n("width.amount", "width", 0.0, 200.0, 5.0, 120.0, "%", "Width, middle band"),
+    n("width.low", "width", 0.0, 200.0, 5.0, 100.0, "%", "Width, bass"),
+    n("width.high", "width", 0.0, 200.0, 5.0, 120.0, "%", "Width, treble"),
+    n("width.xlow", "width", 60.0, 500.0, 10.0, 150.0, "Hz", "Bass up to"),
+    n("width.xhigh", "width", 1000.0, 12000.0, 100.0, 4000.0, "Hz", "Treble from"),
     b("loud.on", "loud", false, "Loudness levelling"),
     n("loud.target", "loud", -30.0, -8.0, 0.5, -18.0, "LUFS", "Target"),
     n("loud.max", "loud", 0.0, 12.0, 0.5, 6.0, "dB", "Largest correction"),
@@ -171,6 +178,7 @@ pub const SCHEMA: &[Param] = &[
     n("out.balance", "out", -100.0, 100.0, 1.0, 0.0, "%", "Balance (left − / right +)"),
     n("lim.ceiling", "out", -6.0, 0.0, 0.1, -1.0, "dB", "Limiter ceiling"),
     n("lim.release", "out", 10.0, 500.0, 5.0, 80.0, "ms", "Limiter release"),
+    b("lim.adapt_rel", "out", false, "Adaptive release"),
 ];
 
 pub const MAX_BANDS: usize = 32;
@@ -245,17 +253,25 @@ fn bands(s: &str) -> Result<Vec<Band>, String> {
     Ok(out)
 }
 
-/// One profile: a value for every schema row.
+/// One profile: a value for every schema row, plus hidden transient external-DSP bypass state.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     num: Vec<f64>,
     pub bands: Vec<Band>,
     pub ir: String,
+    /// Hidden/transient external-DSP bypass (`eq.bypass_ext`, default `false`).
+    /// Smoothly bypasses soft-DSP via `BypassFader` without touching `on` or `eq.on`.
+    pub bypass_ext: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { num: SCHEMA.iter().map(|p| p.def).collect(), bands: Vec::new(), ir: String::new() }
+        Settings {
+            num: SCHEMA.iter().map(|p| p.def).collect(),
+            bands: Vec::new(),
+            ir: String::new(),
+            bypass_ext: false,
+        }
     }
 }
 
@@ -266,7 +282,12 @@ impl Settings {
         let mut s = Settings::default();
         for tok in spec.split('|').filter(|t| !t.trim().is_empty()) {
             let (k, v) = tok.split_once(':').ok_or_else(|| format!("bad token '{tok}'"))?;
-            let i = idx(k.trim()).ok_or_else(|| format!("unknown key '{k}'"))?;
+            let key = k.trim();
+            if key == "eq.bypass_ext" {
+                s.bypass_ext = num(v)? != 0.0;
+                continue;
+            }
+            let i = idx(key).ok_or_else(|| format!("unknown key '{k}'"))?;
             let p = &SCHEMA[i];
             match p.ty {
                 Ty::Bool => s.num[i] = if num(v)? != 0.0 { 1.0 } else { 0.0 },
@@ -315,6 +336,9 @@ impl Settings {
                 Ty::Text => format!("{}:{}", p.key, self.ir),
             });
         }
+        if self.bypass_ext {
+            out.push("eq.bypass_ext:1".into());
+        }
         out.join("|")
     }
 }
@@ -330,15 +354,16 @@ pub struct ConvP {
 /// Stage parameters for one sample rate. `None` or empty means the stage is off.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Plan {
+    pub bypass_ext: bool,
     pub trim: Option<f64>,
     pub conv: Option<ConvP>,
     pub eq: Vec<Coef>,
     pub dyneq: Vec<DynBand>,
     pub bass: Option<BassP>,
     pub colour: Option<ColourP>,
-    pub spatial: Option<SpatialP>,
     pub mbc: Option<MbcP>,
     pub comp: Option<CompP>,
+    pub spatial: Option<SpatialP>,
     pub loud: Option<LoudP>,
     pub lim: Option<LimP>,
     /// Gain applied ahead of the chain, in dB (0 or negative).
@@ -372,7 +397,7 @@ pub fn peak_db(coefs: &[Coef], fs: f64) -> f64 {
 /// `ir` looks up an uploaded impulse response: its generation and peak gain at this rate.
 /// `may_delay` is false on a fast mixer: the plan then holds no audio back.
 pub fn plan(s: &Settings, fs: f64, may_delay: bool, ir: &mut dyn FnMut(&str) -> Option<(u64, f64)>) -> Plan {
-    let mut p = Plan::default();
+    let mut p = Plan { bypass_ext: s.bypass_ext, ..Plan::default() };
     if !s.on("on") {
         return p;
     }
@@ -400,7 +425,11 @@ pub fn plan(s: &Settings, fs: f64, may_delay: bool, ir: &mut dyn FnMut(&str) -> 
         }
     }
     if s.on("bass.on") && (s.n("bass.gain") > 0.0 || s.n("bass.harm") > 0.0 || s.n("bass.cut") > 0.0) {
-        let shelf = if s.n("bass.gain") > 0.0 { design(Kind::LowShelf, fs, s.n("bass.freq"), s.n("bass.gain"), 0.7071) } else { Coef::UNITY };
+        let shelf = if s.n("bass.gain") > 0.0 {
+            design(Kind::LowShelf, fs, s.n("bass.freq"), s.n("bass.gain"), FRAC_1_SQRT_2)
+        } else {
+            Coef::UNITY
+        };
         let harm = s.n("bass.harm") / 100.0;
         p.bass = Some(BassP { shelf, fc: s.n("bass.freq"), harm, cut: s.n("bass.cut") });
         cascade.push(shelf);
@@ -413,20 +442,22 @@ pub fn plan(s: &Settings, fs: f64, may_delay: bool, ir: &mut dyn FnMut(&str) -> 
     boost += peak_db(&cascade, fs).max(0.0);
     let exc = if s.on("exc.on") { s.n("exc.amount") / 100.0 } else { 0.0 };
     let tube = s.on("tube.on").then(|| s.n("tube.drive") / 100.0);
+    let tube_mode = s.n("tube.mode").round() as u8;
     if exc > 0.0 || tube.is_some() {
         if may_delay {
-            p.colour = Some(ColourP { exc, exc_fc: s.n("exc.freq"), tube });
+            p.colour = Some(ColourP { exc, exc_fc: s.n("exc.freq"), tube, tube_mode });
             boost += to_db(1.0 + 0.5 * exc);
         } else {
             p.skipped.push("colour");
         }
     }
     let feed = if s.on("xfeed.on") { s.n("xfeed.level") } else { 0.0 };
+    let xfeed_mode = s.n("xfeed.mode").round() as u8;
     let w = |k: &str| if s.on("width.on") { s.n(k) / 100.0 } else { 1.0 };
     let (width, low, high) = (w("width.amount"), w("width.low"), w("width.high"));
     if feed > 0.0 || width != 1.0 || low != 1.0 || high != 1.0 {
         let (xlow, xhigh) = (s.n("width.xlow"), s.n("width.xhigh").min(0.45 * fs));
-        p.spatial = Some(SpatialP { feed, fc: s.n("xfeed.freq"), width, low, high, xlow, xhigh });
+        p.spatial = Some(SpatialP { feed, fc: s.n("xfeed.freq"), xfeed_mode, width, low, high, xlow, xhigh });
         // A hard-panned source gains (1 + w) / 2.
         boost += to_db((1.0 + width.max(low).max(high)) / 2.0).max(0.0);
     }
@@ -447,6 +478,8 @@ pub fn plan(s: &Settings, fs: f64, may_delay: bool, ir: &mut dyn FnMut(&str) -> 
             attack_ms: s.n("mbc.attack"),
             release_ms: s.n("mbc.release"),
             makeup: s.n("mbc.makeup"),
+            auto_makeup: s.on("mbc.auto_makeup"),
+            adapt_rel: s.on("mbc.adapt_rel"),
         });
     }
     if s.on("loud.on") {
@@ -459,6 +492,8 @@ pub fn plan(s: &Settings, fs: f64, may_delay: bool, ir: &mut dyn FnMut(&str) -> 
             attack_ms: s.n("comp.attack"),
             release_ms: s.n("comp.release"),
             makeup: s.n("comp.makeup"),
+            auto_makeup: s.on("comp.auto_makeup"),
+            adapt_rel: s.on("comp.adapt_rel"),
         });
     }
     let pre = if s.on("pre.auto") { -boost } else { s.n("pre.gain") };
@@ -474,7 +509,7 @@ pub fn plan(s: &Settings, fs: f64, may_delay: bool, ir: &mut dyn FnMut(&str) -> 
         || p.loud.is_some();
     let bal = s.n("out.balance") / 100.0;
     if !any && pre == 0.0 && out == 0.0 && bal == 0.0 {
-        return Plan { skipped: p.skipped, ..Plan::default() };
+        return Plan { bypass_ext: p.bypass_ext, skipped: p.skipped, ..Plan::default() };
     }
     p.pre_db = pre;
     p.boost_db = boost;
@@ -492,7 +527,13 @@ pub fn plan(s: &Settings, fs: f64, may_delay: bool, ir: &mut dyn FnMut(&str) -> 
     };
     let g = db(out);
     let gain = [g * (1.0 - bal.max(0.0)), g * (1.0 + bal.min(0.0))];
-    p.lim = Some(LimP { gain, ceiling: db(s.n("lim.ceiling")), release_ms: s.n("lim.release"), lookahead });
+    p.lim = Some(LimP {
+        gain,
+        ceiling: db(s.n("lim.ceiling")),
+        release_ms: s.n("lim.release"),
+        lookahead,
+        adapt_rel: s.on("lim.adapt_rel"),
+    });
     p
 }
 
@@ -502,6 +543,7 @@ mod tests {
 
     #[test]
     fn schema_is_consistent() {
+        assert_eq!(SCHEMA_VERSION, 5);
         for (i, p) in SCHEMA.iter().enumerate() {
             assert!(GROUPS.iter().any(|g| g.id == p.group), "{}", p.key);
             assert!(SCHEMA.iter().skip(i + 1).all(|o| o.key != p.key), "duplicate {}", p.key);
@@ -511,14 +553,14 @@ mod tests {
             }
         }
         assert_eq!(schema_text().lines().count(), 1 + GROUPS.len() + SCHEMA.len());
-        // One switch per effect, named after it; the pages collapse an effect around it.
+        // Primary switch for each effect is `<id>.on`.
         for g in GROUPS {
             assert!(!g.summary.contains(['\t', '\n']));
             let switches: Vec<&str> = SCHEMA.iter().filter(|p| p.group == g.id && p.ty == Ty::Bool).map(|p| p.key).collect();
             match g.id {
                 "main" => assert_eq!(switches, ["on", "pre.auto"]),
-                "out" => assert!(switches.is_empty()),
-                id => assert_eq!(switches, [format!("{id}.on")], "{id}"),
+                "out" => assert_eq!(switches, ["lim.adapt_rel"]),
+                id => assert_eq!(switches.first().copied(), Some(format!("{id}.on").as_str()), "{id}"),
             }
         }
     }
@@ -544,7 +586,7 @@ mod tests {
         let full = format!("{}|eq.bands:pk/1000/6/1|conv.ir:room|dyneq.1.range:4|dyneq.2.range:-6", all.join("|"));
         for spec in [full.as_str(), "on:1|tube.on:1", "on:1|eq.on:1|eq.bands:pk/100/3/1"] {
             let s = Settings::parse(spec).unwrap();
-            for fs in [44100.0, 48000.0, 96000.0] {
+            for fs in [44100.0, 48000.0, 96000.0, 192000.0] {
                 let fast = plan(&s, fs, false, &mut ir);
                 assert_eq!(fast.latency, 0);
                 assert!(fast.colour.is_none() && fast.lim.as_ref().is_none_or(|l| l.lookahead == 0));
@@ -565,9 +607,18 @@ mod tests {
 
     #[test]
     fn parse_round_trips_and_clamps() {
-        let s = Settings::parse("on:1|eq.on:1|eq.bands:pk/1000/3.5/1.2,ls/80/40/0.7|bass.gain:99|conv.ir:a-b_1.wav").unwrap();
+        let s = Settings::parse(
+            "on:1|eq.on:1|eq.bands:pk/1000/3.5/1.2,ls/80/40/0.7|bass.gain:99|conv.ir:a-b_1.wav|\
+             tube.mode:1|xfeed.mode:1|mbc.auto_makeup:1|mbc.adapt_rel:1|comp.auto_makeup:1|comp.adapt_rel:1|lim.adapt_rel:1|eq.bypass_ext:1",
+        )
+        .unwrap();
         assert_eq!(s.n("bass.gain"), 12.0);
         assert_eq!(s.bands[1].gain, 24.0);
+        assert_eq!(s.n("tube.mode"), 1.0);
+        assert_eq!(s.n("xfeed.mode"), 1.0);
+        assert!(s.on("mbc.auto_makeup") && s.on("mbc.adapt_rel"));
+        assert!(s.on("comp.auto_makeup") && s.on("comp.adapt_rel"));
+        assert!(s.on("lim.adapt_rel") && s.bypass_ext);
         assert_eq!(Settings::parse(&s.spec()).unwrap(), s);
         assert!(Settings::parse("nope:1").is_err());
         assert!(Settings::parse("bass.gain:abc").is_err());

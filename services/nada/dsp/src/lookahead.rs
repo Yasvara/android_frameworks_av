@@ -1,9 +1,11 @@
 //! Look-ahead true-peak limiter, for mix points that may hold audio back (the deep buffer).
-//! The fast mixers keep the zero-delay limiter in `stages`.
+//! Uses the ITU-R BS.1770-5 Annex 2 48-tap 4-phase polyphase FIR true-peak detector and a
+//! normalized causal Hann gain-smoothing FIR.
 
-use crate::ir::bessel_i0;
+use crate::simd::dot12_f64;
 use crate::stages::{LimP, LimStats};
-use crate::{Frame, Stage};
+use crate::{Frame, Stage, StageParam};
+use std::f64::consts::TAU;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
@@ -14,18 +16,86 @@ pub const WAIT: usize = TAPS / 2;
 /// Shortest look-ahead that still leaves a gain ramp.
 pub const MIN_LOOKAHEAD: u32 = (WAIT + 8) as u32;
 
-/// Kaiser-windowed sinc reading the signal `frac` of a sample after history tap `WAIT - 1`.
-fn phase(frac: f64) -> [f64; TAPS] {
-    let (beta, half) = (8.0, WAIT as f64);
-    let mut h: [f64; TAPS] = std::array::from_fn(|j| {
-        let d = j as f64 - (half - 1.0) - frac;
-        let a = std::f64::consts::PI * d;
-        let sinc = if a.abs() < 1e-12 { 1.0 } else { a.sin() / a };
-        sinc * bessel_i0(beta * (1.0 - (d / half).powi(2)).max(0.0).sqrt()) / bessel_i0(beta)
-    });
-    let sum: f64 = h.iter().sum();
-    h.iter_mut().for_each(|v| *v /= sum);
-    h
+const INV_8192: f64 = 1.0 / 8192.0;
+
+/// Exact dyadic (`k / 8192.0`) 4-phase 48-tap FIR interpolating table from ITU-R BS.1770-5 Annex 2.
+pub const ITU_4X: [[f64; TAPS]; 4] = [
+    [
+        14.0 * INV_8192,
+        90.0 * INV_8192,
+        -161.0 * INV_8192,
+        272.0 * INV_8192,
+        -487.0 * INV_8192,
+        1125.0 * INV_8192,
+        7964.0 * INV_8192,
+        -838.0 * INV_8192,
+        390.0 * INV_8192,
+        -218.0 * INV_8192,
+        122.0 * INV_8192,
+        -68.0 * INV_8192,
+    ],
+    [
+        -239.0 * INV_8192,
+        240.0 * INV_8192,
+        -424.0 * INV_8192,
+        730.0 * INV_8192,
+        -1364.0 * INV_8192,
+        3810.0 * INV_8192,
+        6388.0 * INV_8192,
+        -1641.0 * INV_8192,
+        832.0 * INV_8192,
+        -477.0 * INV_8192,
+        271.0 * INV_8192,
+        -155.0 * INV_8192,
+    ],
+    [
+        -155.0 * INV_8192,
+        271.0 * INV_8192,
+        -477.0 * INV_8192,
+        832.0 * INV_8192,
+        -1641.0 * INV_8192,
+        6388.0 * INV_8192,
+        3810.0 * INV_8192,
+        -1364.0 * INV_8192,
+        730.0 * INV_8192,
+        -424.0 * INV_8192,
+        240.0 * INV_8192,
+        -239.0 * INV_8192,
+    ],
+    [
+        -68.0 * INV_8192,
+        122.0 * INV_8192,
+        -218.0 * INV_8192,
+        390.0 * INV_8192,
+        -838.0 * INV_8192,
+        7964.0 * INV_8192,
+        1125.0 * INV_8192,
+        -487.0 * INV_8192,
+        272.0 * INV_8192,
+        -161.0 * INV_8192,
+        90.0 * INV_8192,
+        14.0 * INV_8192,
+    ],
+];
+
+/// Exact maximum L1 norm across the 4 ITU-R BS.1770-5 phases (`16571 / 8192`).
+pub const ITU_4X_MAX_L1: f64 = 2.0228271484375;
+
+/// Normalized causal Hann FIR weights (`k = 1..=ramp`) for smooth gain transitions.
+fn hann_weights(ramp: usize) -> Vec<f64> {
+    let denom = (ramp + 1) as f64;
+    let mut w: Vec<f64> = (1..=ramp)
+        .map(|k| 0.5 * (1.0 - (TAU * k as f64 / denom).cos()))
+        .collect();
+    let sum: f64 = w.iter().sum();
+    if sum > 0.0 {
+        for v in &mut w {
+            *v /= sum;
+        }
+    } else if !w.is_empty() {
+        w[0] = 1.0;
+    }
+    w
 }
 
 /// Minimum of the last `win` values, amortised constant time, no allocation after `new`.
@@ -68,15 +138,19 @@ impl SlideMin {
     }
 }
 
-/// Output gain, then a ceiling on the reconstructed waveform. The detector reads the signal
-/// at four points per sample; the gain is held over the look-ahead and smoothed, so it has
-/// reached its value when the peak leaves the delay line. Exactly unity (a pure delay) while
-/// nothing is above the ceiling. Delay: `lookahead` frames.
+/// Output gain, then a true-peak ceiling on the reconstructed waveform.
+/// The detector reads ITU-R BS.1770-5 4x polyphase true peaks plus raw samples `w[5], w[6]`;
+/// the gain is held over the look-ahead and smoothed by a normalized causal Hann FIR.
+/// Exactly unity (a pure delay) while nothing is above the ceiling. Delay: `lookahead` frames.
 pub struct LookLimiter {
     gain: [f64; 2],
     ceil: f64,
+    rel_base_inv: f64,
     rel: f64,
-    ph: [[f64; TAPS]; 3],
+    adapt_rel: bool,
+    crest_a: f64,
+    pk_sq: f64,
+    rms_sq: f64,
     /// Level below which no inter-sample peak can reach the ceiling.
     quiet: f64,
     hist: [Vec<f64>; 2],
@@ -84,9 +158,9 @@ pub struct LookLimiter {
     hot: usize,
     r: f64,
     min: SlideMin,
-    avg: Vec<f64>,
-    apos: usize,
-    sum: f64,
+    hann: Vec<f64>,
+    ring: Vec<f64>,
+    rpos: usize,
     ones: usize,
     delay: Vec<Frame>,
     dpos: usize,
@@ -97,23 +171,26 @@ impl LookLimiter {
     pub fn new(p: &LimP, fs: f64, stats: Arc<LimStats>) -> Self {
         let look = p.lookahead.max(MIN_LOOKAHEAD) as usize;
         let ramp = look - WAIT;
-        let ph = [phase(0.25), phase(0.5), phase(0.75)];
-        let l1 = ph.iter().map(|h| h.iter().map(|v| v.abs()).sum::<f64>()).fold(1.0, f64::max);
+        let tau_rel = p.release_ms.max(1.0) * 1e-3 * fs;
         LookLimiter {
             gain: p.gain,
             ceil: p.ceiling,
-            rel: 1.0 - (-1.0 / (p.release_ms.max(1.0) * 1e-3 * fs)).exp(),
-            ph,
-            quiet: p.ceiling / l1,
+            rel_base_inv: 1.0 / tau_rel,
+            rel: 1.0 - (-1.0 / tau_rel).exp(),
+            adapt_rel: p.adapt_rel,
+            crest_a: (-1.0 / (0.200 * fs)).exp(),
+            pk_sq: 0.0,
+            rms_sq: 0.0,
+            quiet: p.ceiling / ITU_4X_MAX_L1,
             hist: [vec![0.0; 2 * TAPS], vec![0.0; 2 * TAPS]],
             hpos: 0,
             hot: 0,
             r: 1.0,
             // Two extra samples: a peak between two samples must hold both down.
             min: SlideMin::new(ramp + 2),
-            avg: vec![1.0; ramp],
-            apos: 0,
-            sum: ramp as f64,
+            hann: hann_weights(ramp),
+            ring: vec![1.0; 2 * ramp],
+            rpos: 0,
             ones: ramp,
             delay: vec![[0.0; 2]; look],
             dpos: 0,
@@ -121,15 +198,16 @@ impl LookLimiter {
         }
     }
 
-    /// Largest magnitude of the waveform around the sample that entered `WAIT` samples ago.
+    /// Largest magnitude of the waveform around the sample that entered `WAIT` samples ago,
+    /// checking raw samples `w[WAIT - 1]` and `w[WAIT]` alongside all 4 ITU-R BS.1770-5 phases.
     #[inline]
     fn peak(&self) -> f64 {
         let mut p = 0f64;
         for h in &self.hist {
-            let w = &h[self.hpos..self.hpos + TAPS];
-            p = p.max(w[WAIT - 1].abs());
-            for ph in &self.ph {
-                let v: f64 = w.iter().zip(ph.iter()).map(|(x, c)| x * c).sum();
+            let w: &[f64; TAPS] = h[self.hpos..self.hpos + TAPS].try_into().unwrap();
+            p = p.max(w[WAIT - 1].abs().max(w[WAIT].abs()));
+            for ph in &ITU_4X {
+                let v = dot12_f64(w, ph);
                 p = p.max(v.abs());
             }
         }
@@ -139,7 +217,7 @@ impl LookLimiter {
 
 impl Stage for LookLimiter {
     fn process(&mut self, x: &mut [Frame]) {
-        let ramp = self.avg.len();
+        let ramp = self.hann.len();
         let look = self.delay.len();
         let mut low = 1.0f64;
         for f in x.iter_mut() {
@@ -149,7 +227,14 @@ impl Stage for LookLimiter {
                 h[self.hpos + TAPS] = s;
             }
             self.hpos = (self.hpos + 1) % TAPS;
-            if v[0].abs().max(v[1].abs()) > self.quiet {
+            let raw_pk = v[0].abs().max(v[1].abs());
+            if self.adapt_rel {
+                let sq = raw_pk * raw_pk;
+                let rms = 0.5 * (v[0] * v[0] + v[1] * v[1]);
+                self.pk_sq = sq.max(self.crest_a * self.pk_sq);
+                self.rms_sq = self.crest_a * self.rms_sq + (1.0 - self.crest_a) * rms;
+            }
+            if raw_pk > self.quiet {
                 self.hot = TAPS;
             }
             let want = if self.hot > 0 {
@@ -159,21 +244,33 @@ impl Stage for LookLimiter {
             } else {
                 1.0
             };
-            self.r = if want < self.r { want } else { (self.r + (1.0 - self.r) * self.rel).min(want) };
+            let rel_alpha = if self.adapt_rel {
+                let c2 = (self.pk_sq / self.rms_sq.max(1e-12)).clamp(1.0, 64.0);
+                let inv = (self.rel_base_inv * c2.sqrt()).min(0.5);
+                // 1 - exp(-inv) ≈ inv - 0.5 * inv^2
+                inv - 0.5 * inv * inv
+            } else {
+                self.rel
+            };
+            self.r = if want < self.r { want } else { (self.r + (1.0 - self.r) * rel_alpha).min(want) };
             if self.r > 0.999_999 {
                 self.r = 1.0;
             }
             let m = self.min.push(self.r);
-            self.sum += m - self.avg[self.apos];
-            self.avg[self.apos] = m;
-            self.apos = (self.apos + 1) % ramp;
+            self.ring[self.rpos] = m;
+            self.ring[self.rpos + ramp] = m;
+            self.rpos = (self.rpos + 1) % ramp;
             self.ones = if m == 1.0 { (self.ones + 1).min(ramp) } else { 0 };
             let g = if self.ones >= ramp {
-                // Drop the rounding the running sum has collected.
-                self.sum = ramp as f64;
                 1.0
             } else {
-                (self.sum / ramp as f64).min(1.0)
+                // Convolve the last `ramp` values (oldest at `self.rpos`) with symmetric Hann weights.
+                let slice = &self.ring[self.rpos..self.rpos + ramp];
+                let mut acc = 0.0;
+                for (&s, &w) in slice.iter().zip(self.hann.iter()) {
+                    acc += s * w;
+                }
+                acc.min(1.0)
             };
             low = low.min(g);
             let d = std::mem::replace(&mut self.delay[self.dpos], v);
@@ -192,12 +289,31 @@ impl Stage for LookLimiter {
     fn reset(&mut self) {
         self.hist.iter_mut().for_each(|h| h.fill(0.0));
         self.delay.fill([0.0; 2]);
-        self.avg.fill(1.0);
-        self.sum = self.avg.len() as f64;
-        self.ones = self.avg.len();
+        self.ring.fill(1.0);
+        self.rpos = 0;
+        self.ones = self.hann.len();
         self.r = 1.0;
         self.hot = 0;
+        self.pk_sq = 0.0;
+        self.rms_sq = 0.0;
         self.min.reset();
+    }
+
+    fn update_params(&mut self, p: &StageParam<'_>) -> bool {
+        let StageParam::Lim(lp, fs) = p else { return false };
+        let look = lp.lookahead.max(MIN_LOOKAHEAD) as usize;
+        if lp.lookahead == 0 || look != self.delay.len() {
+            return false;
+        }
+        let tau_rel = lp.release_ms.max(1.0) * 1e-3 * fs;
+        self.gain = lp.gain;
+        self.ceil = lp.ceiling;
+        self.quiet = lp.ceiling / ITU_4X_MAX_L1;
+        self.rel_base_inv = 1.0 / tau_rel;
+        self.rel = 1.0 - (-1.0 / tau_rel).exp();
+        self.adapt_rel = lp.adapt_rel;
+        self.crest_a = (-1.0 / (0.200 * fs)).exp();
+        true
     }
 }
 
@@ -207,7 +323,7 @@ mod tests {
     use crate::stages::Limiter;
 
     fn lim(ceiling: f64) -> LookLimiter {
-        let p = LimP { gain: [1.0; 2], ceiling, release_ms: 80.0, lookahead: 72 };
+        let p = LimP { gain: [1.0; 2], ceiling, release_ms: 80.0, lookahead: 72, adapt_rel: false };
         LookLimiter::new(&p, 48000.0, Arc::new(LimStats::default()))
     }
 
@@ -228,6 +344,25 @@ mod tests {
             }
         }
         peak
+    }
+
+    #[test]
+    fn itu_table_exact_l1_and_dc_guard() {
+        let max_l1 = ITU_4X
+            .iter()
+            .map(|ph| ph.iter().map(|v| v.abs()).sum::<f64>())
+            .fold(0.0f64, f64::max);
+        assert_eq!(max_l1, ITU_4X_MAX_L1);
+        assert_eq!(ITU_4X_MAX_L1, 2.0228271484375);
+
+        // Phases 1 & 2 sum to < 1.0 at DC (-0.237 dB), so w[5]/w[6] must prevent DC under-read.
+        let mut l = lim(0.5);
+        let mut dc = vec![[1.0, 1.0]; 2048];
+        l.process(&mut dc);
+        assert!(dc.iter().all(|f| f[0].abs() <= 0.5 + 1e-12));
+        // Steady-state DC output must sit at the ceiling without under-reading.
+        let dc_gain = ITU_4X[0].iter().sum::<f64>();
+        assert!((dc[1500][0] - 0.5 / dc_gain).abs() < 1e-6, "dc={}", dc[1500][0]);
     }
 
     #[test]
@@ -267,10 +402,25 @@ mod tests {
             assert!(tp <= 0.9 * tol, "true peak {tp} at w={w}");
             assert!(tp > 0.8, "over-limited: {tp}");
         }
+        // +6 dBTP burst enforcement.
+        let mut burst: Vec<Frame> = (0..4096)
+            .map(|i| {
+                let v = if (1000..1500).contains(&i) {
+                    2.0 * (i as f64 * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4).sin()
+                } else {
+                    0.1 * (i as f64 * 0.1).sin()
+                };
+                [v, v]
+            })
+            .collect();
+        lim(0.9).process(&mut burst);
+        let out: Vec<f64> = burst.iter().map(|f| f[0]).collect();
+        assert!(true_peak(&out) <= 0.9 * 1.02);
+
         // The zero-delay limiter looks at samples only and lets the same peak through.
         let w = std::f64::consts::FRAC_PI_2;
         let mut x: Vec<Frame> = (0..6000).map(|i| [1.25 * (i as f64 * w + std::f64::consts::FRAC_PI_4).sin(); 2]).collect();
-        let p = LimP { gain: [1.0; 2], ceiling: 0.9, release_ms: 80.0, lookahead: 0 };
+        let p = LimP { gain: [1.0; 2], ceiling: 0.9, release_ms: 80.0, lookahead: 0, adapt_rel: false };
         Limiter::new(&p, 48000.0, Arc::new(LimStats::default())).process(&mut x);
         let out: Vec<f64> = x[2000..].iter().map(|f| f[0]).collect();
         assert!(true_peak(&out) > 1.2);
