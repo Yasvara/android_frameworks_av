@@ -10,11 +10,6 @@ package {
 cc_library_static {
     name: "libstagefright_webm",
 
-    cflags: [
-        "-Wall",
-        "-Werror",
-    ],
-
     sanitize: {
         misc_undefined: [
             "signed-integer-overflow",
@@ -31,42 +26,19 @@ cc_library_static {
         "WebmWriter.cpp",
     ],
 
-// QTI_BEGIN: 2018-02-19: Audio: frameworks/av: enable audio extended features
-    include_dirs: [
-// QTI_END: 2018-02-19: Audio: frameworks/av: enable audio extended features
-        "frameworks/av/media/module/mpeg2ts",
-// QTI_BEGIN: 2018-02-19: Audio: frameworks/av: enable audio extended features
-        "frameworks/av/media/libavextensions",
-    ],
-// QTI_END: 2018-02-19: Audio: frameworks/av: enable audio extended features
     local_include_dirs: [
         "include/webm",
     ],
 
     export_include_dirs: ["include"],
 
-    static_libs: [
-        "libstagefright_mpeg2support_nocrypto",
-    ],
-
     shared_libs: [
         "framework-permission-aidl-cpp",
-        "libaudiofoundation",
+        "libaudiofoundation_system",
         "libdatasource",
         "liblog",
         "libstagefright_foundation",
         "libutils",
-// QTI_BEGIN: 2018-02-19: Audio: frameworks/av: enable audio extended features
-        "libhidlbase",
-        "libui",
-        "libgui",
-        "libmediadrm",
-        "libnativewindow",
-        "libcrypto",
-        "android.hardware.media.omx@1.0",
-        "libhidlmemory",
-// QTI_END: 2018-02-19: Audio: frameworks/av: enable audio extended features
-        "libcamera_client",
     ],
 
     header_libs: [

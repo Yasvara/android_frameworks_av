@@ -30,9 +30,6 @@ filegroup {
         "StagefrightMetadataRetriever.cpp",
         "StagefrightRecorder.cpp",
         "TestPlayerStub.cpp",
-// QTI_BEGIN: 2023-06-21: Video: libmediaplayerservice: Enable perfboost during heif decode
-        "mpctl/PerfBoost.cpp",
-// QTI_END: 2023-06-21: Video: libmediaplayerservice: Enable perfboost during heif decode
     ],
 }
 
@@ -55,7 +52,7 @@ cc_defaults {
         "libactivitymanager_aidl",
         "libandroid_net",
         "libaudioclient_aidl_conversion",
-        "libaudiofoundation",
+        "libaudiofoundation_system",
         "libbase",
         "libbinder",
         "libbinder_ndk",
@@ -81,10 +78,7 @@ cc_defaults {
         "libstagefright",
         "libstagefright_foundation",
         "libstagefright_httplive",
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-        "libstagefright_omx",
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-        "libui",
+        "libstagefright_surface_utils",
         "libutils",
         "packagemanager_aidl-cpp",
         "server_configurable_flags",
@@ -95,7 +89,6 @@ cc_defaults {
         "libstagefright_rtsp_headers",
         "libstagefright_webm_headers",
         "media_plugin_headers",
-        "libstagefright_mpeg2support_headers",
     ],
 
     static_libs: [
@@ -109,12 +102,6 @@ cc_defaults {
         "libstagefright_timedtext",
     ],
 
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-    whole_static_libs: [
-        "libavmediaserviceextensions",
-    ],
-
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
     sanitize: {
         cfi: true,
     },
@@ -134,14 +121,6 @@ cc_library {
 
     export_header_lib_headers: [
         "libmediautils_headers",
-    ],
-
-    include_dirs: [
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-        "frameworks/av/media/libavextensions",
-        "frameworks/av/media/libmediaextractor",
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-        "frameworks/av/media/module/mpeg2ts",
     ],
 
     export_include_dirs: [

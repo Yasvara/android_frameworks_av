@@ -592,7 +592,7 @@ EffectModule::EffectModule(const sp<EffectCallbackInterface>& callback, effect_d
         goto Error;
     }
 
-    setOffloaded_l(callback->isOffloadOrDirect(), callback->io());
+    setOffloaded_l(callback->isOffload(), callback->io());
     ALOGV("%s Constructor success name %s, Interface %p", __func__, mDescriptor.name,
           mEffectInterface.get());
 
@@ -1891,7 +1891,7 @@ status_t EffectHandle::initCheck() const
 #define VALUE_OR_RETURN_STATUS_AS_OUT(exp)              \
     ({                                                  \
         auto _tmp = (exp);                              \
-        if (!_tmp.ok()) { RETURN(_tmp.error()); }       \
+        if (!_tmp.has_value()) { RETURN(_tmp.error()); }       \
         std::move(_tmp.value());                        \
     })
 
@@ -2350,9 +2350,7 @@ void EffectChain::process_l() {
     // never process effects when:
     // - on an OFFLOAD thread
     // - no more tracks are on the session and the effect tail has been rendered
-// QTI_BEGIN: 2020-04-03: Audio: Effects: Check DIRECT output while offloading effect
-    bool doProcess = !mEffectCallback->isOffloadOrMmap() && !mEffectCallback->isOffloadOrDirect();
-// QTI_END: 2020-04-03: Audio: Effects: Check DIRECT output while offloading effect
+    bool doProcess = !mEffectCallback->isOffloadOrMmap();
     if (!audio_is_global_session(mSessionId)) {
         bool tracksOnSession = (trackCnt() != 0);
 

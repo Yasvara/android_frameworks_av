@@ -22,7 +22,6 @@
 
 #include <media/stagefright/foundation/ADebug.h>
 #include <media/stagefright/foundation/AString.h>
-#include <mediaplayerservice/AVMediaServiceExtensions.h>
 
 #include <stdlib.h>
 
@@ -302,20 +301,9 @@ bool ASessionDescription::getDurationUs(int64_t *durationUs) const {
     }
 
     float from, to;
-// QTI_BEGIN: 2019-05-06: Video: av: Strip avextension modifications for libmedia2_jni
-#ifndef __NO_AVEXTENSIONS__
-// QTI_END: 2019-05-06: Video: av: Strip avextension modifications for libmedia2_jni
-    if (!AVMediaServiceUtils::get()->parseNTPRange(
-            value.c_str() + 4, &from, &to)) {
-        return false;
-    }
-// QTI_BEGIN: 2019-05-06: Video: av: Strip avextension modifications for libmedia2_jni
-#else
     if (!parseNTPRange(value.c_str() + 4, &from, &to)) {
         return false;
     }
-#endif
-// QTI_END: 2019-05-06: Video: av: Strip avextension modifications for libmedia2_jni
 
     *durationUs = (int64_t)((to - from) * 1E6);
 

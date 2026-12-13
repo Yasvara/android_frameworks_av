@@ -30,14 +30,12 @@
 #include <PolicyAudioPort.h>
 #include <IOProfile.h>
 #include <AudioIODescriptorInterface.h>
+#include <com_android_media_audio.h>
 #include <com_android_media_audioserver.h>
 #include <policy.h>
 #include <media/AudioContainers.h>
 #include <utils/String8.h>
 #include <utils/Log.h>
-// QTI_BEGIN: 2018-03-22: Audio: Disable a2dp support on FM active
-#include <cutils/properties.h>
-// QTI_END: 2018-03-22: Audio: Disable a2dp support on FM active
 
 namespace android::audio_policy {
 
@@ -60,10 +58,8 @@ status_t Engine::loadWithFallback(const T& configSource) {
     initializeLegacyStrategyMaps();
 
     return OK;
-// QTI_BEGIN: 2018-02-19: Audio: audiopolicy: make audio policy extensible
 }
 
-// QTI_END: 2018-02-19: Audio: audiopolicy: make audio policy extensible
 
 status_t Engine::setForceUse(audio_policy_force_use_t usage, audio_policy_forced_cfg_t config)
 {
@@ -127,6 +123,7 @@ status_t Engine::setForceUse(audio_policy_force_use_t usage, audio_policy_forced
         break;
     case AUDIO_POLICY_FORCE_FOR_VIBRATE_RINGING:
         if (config != AUDIO_POLICY_FORCE_BT_SCO && config != AUDIO_POLICY_FORCE_BT_BLE
+                && config != AUDIO_POLICY_FORCE_BT_ASHA
                 && config != AUDIO_POLICY_FORCE_NONE) {
             ALOGW("setForceUse() invalid config %d for VIBRATE_RINGING", config);
             return BAD_VALUE;
@@ -304,10 +301,6 @@ DeviceVector Engine::getDevicesForStrategyInt(legacy_strategy strategy,
     case STRATEGY_PHONE: {
         // TODO(b/243670205): remove this logic that gives preference to last removable devices
         // once a UX decision has been made
-        if (getDpConnAndAllowedForVoice() && isInCall()) {
-            devices = availableOutputDevices.getDevicesFromType(AUDIO_DEVICE_OUT_AUX_DIGITAL);
-            if (!devices.isEmpty()) break;
-        }
         devices = availableOutputDevices.getFirstDevicesFromTypes(
                         getLastRemovableMediaDevices(GROUP_NONE, {
                             // excluding HEARING_AID and BLE_HEADSET because Dialer uses
@@ -324,7 +317,7 @@ DeviceVector Engine::getDevicesForStrategyInt(legacy_strategy strategy,
     } break;
 
     case STRATEGY_SONIFICATION:
-    case STRATEGY_ENFORCED_AUDIBLE:
+    case STRATEGY_ENFORCED_AUDIBLE: {
         // strategy STRATEGY_ENFORCED_AUDIBLE uses same routing policy as STRATEGY_SONIFICATION
         // except:
         //   - when in call where it doesn't default to STRATEGY_PHONE behavior
@@ -364,36 +357,43 @@ DeviceVector Engine::getDevicesForStrategyInt(legacy_strategy strategy,
             devices.add(devices2);
             break;
         }
-// QTI_BEGIN: 2019-03-29: Audio: audiopolicy: allow dp device selection for voice usecases
-        // if display-port is connected and being used in voice usecase,
-        // play ringtone over speaker and display-port
-        if ((strategy == STRATEGY_SONIFICATION) && getDpConnAndAllowedForVoice()) {
-// QTI_END: 2019-03-29: Audio: audiopolicy: allow dp device selection for voice usecases
-             DeviceVector devices2 = availableOutputDevices.getDevicesFromType(
-                 AUDIO_DEVICE_OUT_AUX_DIGITAL);
-             if (!devices2.isEmpty()) {
-               devices.add(devices2);
-               break;
-// QTI_BEGIN: 2019-03-29: Audio: audiopolicy: allow dp device selection for voice usecases
-             }
-        }
-// QTI_END: 2019-03-29: Audio: audiopolicy: allow dp device selection for voice usecases
 
         // if LEA headset is connected and we are told to use it, play ringtone over
         // speaker and BT LEA
-        if (!availableOutputDevices.getDevicesFromTypes(getAudioDeviceOutAllBleSet()).isEmpty()
-                && audio_is_ble_out_device(getPreferredDeviceTypeForLegacyStrategy(
-                                       availableOutputDevices, STRATEGY_PHONE))) {
+        bool ashaRingerFix = com_android_media_audio_asha_ringer_vibrate_fix();
+        if ((!availableOutputDevices.getDevicesFromTypes(getAudioDeviceOutAllBleSet()).isEmpty()
+                || (ashaRingerFix && !availableOutputDevices.getDevicesFromType(
+                        AUDIO_DEVICE_OUT_HEARING_AID).isEmpty()))
+                && (audio_is_ble_out_device(getPreferredDeviceTypeForLegacyStrategy(
+                                       availableOutputDevices, STRATEGY_PHONE))
+                || (ashaRingerFix && getPreferredDeviceTypeForLegacyStrategy(
+                        availableOutputDevices, STRATEGY_PHONE) == AUDIO_DEVICE_OUT_HEARING_AID))) {
             DeviceVector devices2;
-            devices2 = availableOutputDevices.getFirstDevicesFromTypes({
-                    AUDIO_DEVICE_OUT_BLE_HEADSET, AUDIO_DEVICE_OUT_BLE_SPEAKER,
-                    AUDIO_DEVICE_OUT_BLE_HEARING_AID});
+            auto forceVibrateRinging = getForceUse(AUDIO_POLICY_FORCE_FOR_VIBRATE_RINGING);
+            if (ashaRingerFix) {
+                if (forceVibrateRinging == AUDIO_POLICY_FORCE_BT_ASHA) {
+                    devices2 = availableOutputDevices.getFirstDevicesFromTypes({
+                            AUDIO_DEVICE_OUT_HEARING_AID});
+                } else if (forceVibrateRinging == AUDIO_POLICY_FORCE_BT_BLE) {
+                    devices2 = availableOutputDevices.getFirstDevicesFromTypes({
+                            AUDIO_DEVICE_OUT_BLE_HEADSET, AUDIO_DEVICE_OUT_BLE_SPEAKER,
+                            AUDIO_DEVICE_OUT_BLE_HEARING_AID});
+                } else {
+                    devices2 = availableOutputDevices.getFirstDevicesFromTypes({
+                            AUDIO_DEVICE_OUT_BLE_HEADSET, AUDIO_DEVICE_OUT_BLE_SPEAKER,
+                            AUDIO_DEVICE_OUT_BLE_HEARING_AID, AUDIO_DEVICE_OUT_HEARING_AID});
+                }
+            } else {
+                devices2 = availableOutputDevices.getFirstDevicesFromTypes({
+                        AUDIO_DEVICE_OUT_BLE_HEADSET, AUDIO_DEVICE_OUT_BLE_SPEAKER,
+                        AUDIO_DEVICE_OUT_BLE_HEARING_AID});
+            }
             // devices2 cannot be empty at this point
-            // Use ONLY Bluetooth LEA output when ringing in vibration mode
+            // Use ONLY Bluetooth LEA/ASHA output when ringing in vibration mode
             if (!((getForceUse(AUDIO_POLICY_FORCE_FOR_SYSTEM) == AUDIO_POLICY_FORCE_SYSTEM_ENFORCED)
                         && (strategy == STRATEGY_ENFORCED_AUDIBLE))
-                    && (getForceUse(AUDIO_POLICY_FORCE_FOR_VIBRATE_RINGING)
-                                               == AUDIO_POLICY_FORCE_BT_BLE)) {
+                    && (forceVibrateRinging == AUDIO_POLICY_FORCE_BT_BLE
+                        || (ashaRingerFix && forceVibrateRinging == AUDIO_POLICY_FORCE_BT_ASHA))) {
                 devices = devices2;
                 break;
             }
@@ -407,7 +407,7 @@ DeviceVector Engine::getDevicesForStrategyInt(legacy_strategy strategy,
             devices.add(devices2);
             break;
         }
-
+    }
         // The second device used for sonification is the same as the device used by media strategy
         FALLTHROUGH_INTENDED;
 
@@ -417,15 +417,6 @@ DeviceVector Engine::getDevicesForStrategyInt(legacy_strategy strategy,
     case STRATEGY_REROUTING:
     case STRATEGY_ASSISTANT:
     case STRATEGY_MEDIA: {
-        if (isInCall() && devices.isEmpty()) {
-          // when in call, get the device for Phone strategy
-          devices = getDevicesForStrategyInt(
-                    STRATEGY_PHONE, availableOutputDevices, outputs);
-          break;
-// QTI_BEGIN: 2018-03-22: Audio: audiopolicy: support extended feature in audiopolicymanager
-        }
-
-// QTI_END: 2018-03-22: Audio: audiopolicy: support extended feature in audiopolicymanager
         DeviceVector devices2;
         if (strategy != STRATEGY_SONIFICATION) {
             // no sonification on remote submix (e.g. WFD)
@@ -499,13 +490,6 @@ DeviceVector Engine::getDevicesForStrategyInt(legacy_strategy strategy,
                     AUDIO_DEVICE_OUT_ANLG_DOCK_HEADSET);
         }
 
-// QTI_BEGIN: 2024-07-11: Audio: av: Add missing support for proxy out
-        if ((devices2.isEmpty()) && (strategy != STRATEGY_SONIFICATION) && (devices.isEmpty())) {
-            // no sonification on WFD sink
-            devices2 = availableOutputDevices.getDevicesFromType(AUDIO_DEVICE_OUT_PROXY);
-        }
-
-// QTI_END: 2024-07-11: Audio: av: Add missing support for proxy out
         if (devices2.isEmpty()) {
             devices2 = availableOutputDevices.getFirstDevicesFromTypes({
                         AUDIO_DEVICE_OUT_DGTL_DOCK_HEADSET, AUDIO_DEVICE_OUT_SPEAKER});
@@ -596,18 +580,6 @@ DeviceVector Engine::getDisabledDevicesForInputSource(
     return disabledDevices;
 }
 
-// QTI_BEGIN: 2023-09-28: Audio: audiopolicy: Add check to route AUDIO_DEVICE_IN_IP device
-sp<DeviceDescriptor> Engine::getIPDevice(const DeviceVector &availableDevices) const
-{
-    sp<DeviceDescriptor> device = nullptr;
-    if (property_get_bool("vendor.audio.enable.proxyrecord", false)) {
-        device = availableDevices.getDevice(
-                AUDIO_DEVICE_IN_IP, String8(""), AUDIO_FORMAT_DEFAULT);
-    }
-    return device;
-}
-
-// QTI_END: 2023-09-28: Audio: audiopolicy: Add check to route AUDIO_DEVICE_IN_IP device
 sp<DeviceDescriptor> Engine::getDeviceForInputSource(audio_source_t inputSource) const
 {
     const DeviceVector availableOutputDevices = getApmObserver()->getAvailableOutputDevices();
@@ -658,16 +630,6 @@ sp<DeviceDescriptor> Engine::getDeviceForInputSource(audio_source_t inputSource)
     switch (inputSource) {
     case AUDIO_SOURCE_DEFAULT:
     case AUDIO_SOURCE_MIC:
-        if (property_get_bool("vendor.audio.enable.mirrorlink", false)) {
-            device = availableDevices.getDevice(
-                    AUDIO_DEVICE_IN_REMOTE_SUBMIX, String8(""), AUDIO_FORMAT_DEFAULT);
-            if (device != nullptr) break;
-        }
-// QTI_BEGIN: 2023-09-28: Audio: audiopolicy: Add check to route AUDIO_DEVICE_IN_IP device
-        device = getIPDevice(availableDevices);
-        if (device != nullptr) break;
-
-// QTI_END: 2023-09-28: Audio: audiopolicy: Add check to route AUDIO_DEVICE_IN_IP device
         device = availableDevices.getDevice(
                 AUDIO_DEVICE_IN_BLUETOOTH_A2DP, String8(""), AUDIO_FORMAT_DEFAULT);
         if (device != nullptr) break;
@@ -695,11 +657,6 @@ sp<DeviceDescriptor> Engine::getDeviceForInputSource(audio_source_t inputSource)
             }
         }
 
-// QTI_BEGIN: 2023-09-28: Audio: audiopolicy: Add check to route AUDIO_DEVICE_IN_IP device
-        device = getIPDevice(availableDevices);
-        if (device != nullptr) break;
-
-// QTI_END: 2023-09-28: Audio: audiopolicy: Add check to route AUDIO_DEVICE_IN_IP device
         if (audio_is_bluetooth_out_sco_device(commDeviceType)) {
             // if SCO device is requested but no SCO device is available, fall back to default case
             device = availableDevices.getDevice(
@@ -738,11 +695,6 @@ sp<DeviceDescriptor> Engine::getDeviceForInputSource(audio_source_t inputSource)
 
     case AUDIO_SOURCE_VOICE_RECOGNITION:
     case AUDIO_SOURCE_UNPROCESSED:
-        if (property_get_bool("vendor.audio.enable.mirrorlink", false)) {
-            device = availableDevices.getDevice(
-                    AUDIO_DEVICE_IN_REMOTE_SUBMIX, String8(""), AUDIO_FORMAT_DEFAULT);
-            if (device != nullptr) break;
-        }
         if (audio_is_bluetooth_out_sco_device(commDeviceType)) {
             device = availableDevices.getDevice(
                     AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET, String8(""), AUDIO_FORMAT_DEFAULT);
@@ -765,17 +717,11 @@ sp<DeviceDescriptor> Engine::getDeviceForInputSource(audio_source_t inputSource)
         } else {
             ALOGE("%s, AUDIO_SOURCE_HOTWORD: Primary devices not found", __func__);
         }
-        if (property_get_bool("vendor.audio.enable.mirrorlink", false)) {
-            device = availableDevices.getDevice(
-                    AUDIO_DEVICE_IN_REMOTE_SUBMIX, String8(""), AUDIO_FORMAT_DEFAULT);
-            if (device != nullptr) break;
-        }
         if (audio_is_bluetooth_out_sco_device(commDeviceType)) {
             device = availableDevices.getDevice(
                     AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET, String8(""), AUDIO_FORMAT_DEFAULT);
             if (device != nullptr) break;
         }
-
         device = availableDevices.getFirstExistingDevice({
                 AUDIO_DEVICE_IN_WIRED_HEADSET,
                 AUDIO_DEVICE_IN_USB_HEADSET, AUDIO_DEVICE_IN_USB_DEVICE,
@@ -783,11 +729,6 @@ sp<DeviceDescriptor> Engine::getDeviceForInputSource(audio_source_t inputSource)
         break;
     case AUDIO_SOURCE_CAMCORDER:
         // For a device without built-in mic, adding usb device
-// QTI_BEGIN: 2023-09-28: Audio: audiopolicy: Add check to route AUDIO_DEVICE_IN_IP device
-        device = getIPDevice(availableDevices);
-        if (device != nullptr) break;
-
-// QTI_END: 2023-09-28: Audio: audiopolicy: Add check to route AUDIO_DEVICE_IN_IP device
         device = availableDevices.getFirstExistingDevice({
                 AUDIO_DEVICE_IN_BACK_MIC, AUDIO_DEVICE_IN_BUILTIN_MIC,
                 AUDIO_DEVICE_IN_USB_DEVICE});

@@ -93,10 +93,8 @@ class LinearBuffer : public C2Buffer {
   public:
     explicit LinearBuffer(const std::shared_ptr<C2LinearBlock>& block)
         : C2Buffer({block->share(block->offset(), block->size(), ::C2Fence())}) {}
-// QTI_BEGIN: 2019-07-01: Video: codec2: vts-video: align input buffer size for decoders
 
     explicit LinearBuffer(const std::shared_ptr<C2LinearBlock>& block, size_t size)
-// QTI_END: 2019-07-01: Video: codec2: vts-video: align input buffer size for decoders
         : C2Buffer({block->share(block->offset(), size, ::C2Fence())}) {}
 };
 
@@ -282,9 +280,11 @@ class Codec2VideoDecHidlTestBase : public ::testing::Test {
                                 int newMaxDequeueCount = outputDelay.value + kSmoothnessFactor;
                                 ALOGD("handleWorkDone: output delay %u newMaxDequeueCount %d",
                                       outputDelay.value, newMaxDequeueCount);
-                                if (mSurface && newMaxDequeueCount != mMaxDequeueCount) {
+                                if (newMaxDequeueCount != mMaxDequeueCount) {
                                     mMaxDequeueCount = newMaxDequeueCount;
-                                    mSurface->setMaxDequeuedBufferCount(mMaxDequeueCount);
+                                    if (mSurface) {
+                                        mSurface->setMaxDequeuedBufferCount(mMaxDequeueCount);
+                                    }
                                     mComponent->setOutputSurfaceMaxDequeueCount(mMaxDequeueCount);
                                 }
                             }
@@ -478,9 +478,10 @@ void setOutputSurface(const std::shared_ptr<android::Codec2Client::Component>& c
     bool aidl = ::android::IsCodec2AidlHalSelected();
     if (aidl) {
         // AIDL does not support blockpool-less mode.
-        c2_status_t poolRet = component->createBlockPool(
-                C2PlatformAllocatorStore::IGBA, &poolId, &configurable);
-        ASSERT_EQ(poolRet, C2_OK) << "setOutputSurface failed";
+        C2Allocator::id_t allocatorId = (surfMode == SURFACE) ? C2PlatformAllocatorStore::IGBA
+                                                              : C2PlatformAllocatorStore::GRALLOC;
+        c2_status_t poolRet = component->createBlockPool(allocatorId, &poolId, &configurable);
+        ASSERT_EQ(poolRet, C2_OK) << "setOutputSurface failed to create block pool";
     }
 
     if (surfMode == SURFACE) {
@@ -505,11 +506,16 @@ void setOutputSurface(const std::shared_ptr<android::Codec2Client::Component>& c
           (unsigned long long)poolIdsTuning->m.values[0], err);
     ASSERT_EQ(err, C2_OK) << "config poolId failed";
 
-    err = component->setOutputSurface(poolId, producer, generation, maxDequeueBuffers);
-    std::string surfStr = surfMode == NO_SURFACE ? "NO_SURFACE" :
-            (surfMode == NULL_SURFACE ? "NULL_SURFACE" : "WITH_SURFACE");
+    // In AIDL HAL, setOutputSurface() is only required when binding to an active
+    // surface backed by AidlGraphicBufferAllocator; non-surface modes use GRALLOC directly.
+    if (!aidl || surfMode == SURFACE) {
+        err = component->setOutputSurface(poolId, surface, generation, maxDequeueBuffers);
+        std::string surfStr = surfMode == NO_SURFACE ? "NO_SURFACE"
+                                                     : (surfMode == NULL_SURFACE ? "NULL_SURFACE"
+                                                                                 : "WITH_SURFACE");
 
-    ASSERT_EQ(err, C2_OK) << "setOutputSurface failed, surfMode: " << surfStr;
+        ASSERT_EQ(err, C2_OK) << "setOutputSurface failed, surfMode: " << surfStr;
+    }
     maxDequeueCount = maxDequeueBuffers;
 }
 
@@ -579,19 +585,13 @@ void decodeNFrames(const std::shared_ptr<android::Codec2Client::Component>& comp
                 fprintf(stderr, "C2LinearBlock::map() failed : %d", view.error());
                 break;
             }
-// QTI_BEGIN: 2019-07-01: Video: codec2: vts-video: align input buffer size for decoders
             ASSERT_EQ((size_t)alignedSize, view.capacity());
-// QTI_END: 2019-07-01: Video: codec2: vts-video: align input buffer size for decoders
             ASSERT_EQ(0u, view.offset());
-// QTI_BEGIN: 2019-07-01: Video: codec2: vts-video: align input buffer size for decoders
             ASSERT_EQ((size_t)alignedSize, view.size());
-// QTI_END: 2019-07-01: Video: codec2: vts-video: align input buffer size for decoders
 
             memcpy(view.base(), data, size);
 
-// QTI_BEGIN: 2019-07-01: Video: codec2: vts-video: align input buffer size for decoders
             work->input.buffers.emplace_back(new LinearBuffer(block, size));
-// QTI_END: 2019-07-01: Video: codec2: vts-video: align input buffer size for decoders
             free(data);
         }
         work->worklets.clear();

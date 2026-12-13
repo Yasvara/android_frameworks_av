@@ -36,9 +36,6 @@
 #include <media/IAudioFlinger.h>
 #include <media/MediaMetricsItem.h>
 #include <media/TypeConverter.h>
-// QTI_BEGIN: 2018-04-05: Secure Systems: SEEMP: add framework instrumentation
-#include <media/SeempLog.h>
-// QTI_END: 2018-04-05: Secure Systems: SEEMP: add framework instrumentation
 
 #define WAIT_PERIOD_MS          10
 
@@ -261,7 +258,7 @@ status_t AudioRecord::set(
         adjPid = callingPid;
     }
     auto clientAttributionSourcePid = legacy2aidl_pid_t_int32_t(adjPid);
-    if (!clientAttributionSourcePid.ok()) {
+    if (!clientAttributionSourcePid.has_value()) {
         return logIfErrorAndReturnStatus(BAD_VALUE,
                                          StringPrintf("%s: received invalid client attribution "
                                                       "source pid, pid: %d, sessionId: %d",
@@ -274,7 +271,7 @@ status_t AudioRecord::set(
         adjUid = IPCThreadState::self()->getCallingUid();
     }
     auto clientAttributionSourceUid = legacy2aidl_uid_t_int32_t(adjUid);
-    if (!clientAttributionSourceUid.ok()) {
+    if (!clientAttributionSourceUid.has_value()) {
         return logIfErrorAndReturnStatus(BAD_VALUE,
                                          StringPrintf("%s: received invalid client attribution "
                                                       "source uid, pid: %d, session id: %d",
@@ -419,14 +416,7 @@ status_t AudioRecord::set(
     }
 
     // TODO: add audio hardware input latency here
-// QTI_BEGIN: 2018-02-19: Audio: frameworks/av: enable audio extended features
-    if (mTransfer == TRANSFER_CALLBACK ||
-            mTransfer == TRANSFER_SYNC) {
-        mLatency = (1000 * mNotificationFramesAct) / mSampleRate;
-    } else {
-        mLatency = (1000 * mFrameCount) / mSampleRate;
-    }
-// QTI_END: 2018-02-19: Audio: frameworks/av: enable audio extended features
+    mLatency = (1000LL * mFrameCount) / mSampleRate;
     mMarkerPosition = 0;
     mMarkerReached = false;
     mNewPosition = 0;
@@ -447,9 +437,6 @@ status_t AudioRecord::start(AudioSystem::sync_event_t event, audio_session_t tri
 {
     const int64_t beginNs = systemTime();
     ALOGV("%s(%d): sync event %d trigger session %d", __func__, mPortId, event, triggerSession);
-// QTI_BEGIN: 2018-04-05: Secure Systems: SEEMP: add framework instrumentation
-    SEEMPLOG_RECORD(71,"");
-// QTI_END: 2018-04-05: Secure Systems: SEEMP: add framework instrumentation
     AutoMutex lock(mLock);
 
     status_t status = NO_ERROR;
@@ -909,7 +896,7 @@ status_t AudioRecord::createRecord_l(const Modulo<uint32_t> &epoch)
     do {
         media::CreateRecordResponse response;
         auto aidlInput = input.toAidl();
-        if (!aidlInput.ok()) {
+        if (!aidlInput.has_value()) {
             return logIfErrorAndReturnStatus(
                     BAD_VALUE,
                     StringPrintf("%s(%d): Could not create record due to invalid input", __func__,
@@ -919,7 +906,7 @@ status_t AudioRecord::createRecord_l(const Modulo<uint32_t> &epoch)
         status = audioFlinger->createRecord(aidlInput.value(), response);
 
         auto recordOutput = IAudioFlinger::CreateRecordOutput::fromAidl(response);
-        if (!recordOutput.ok()) {
+        if (!recordOutput.has_value()) {
             return logIfErrorAndReturnStatus(
                     BAD_VALUE,
                     StringPrintf("%s(%d): Could not create record output due to invalid response",
@@ -962,17 +949,9 @@ status_t AudioRecord::createRecord_l(const Modulo<uint32_t> &epoch)
     mSessionId = output.sessionId;
     mSampleRate = output.sampleRate;
     mServerConfig = output.serverConfig;
-// QTI_BEGIN: 2022-04-01: Audio: av: fix compress capture with AudioRecord
-    if (audio_is_linear_pcm(mServerConfig.format)) {
-// QTI_END: 2022-04-01: Audio: av: fix compress capture with AudioRecord
-      mServerFrameSize = audio_bytes_per_frame(
+    mServerFrameSize = audio_bytes_per_frame(
             audio_channel_count_from_in_mask(mServerConfig.channel_mask), mServerConfig.format);
-      mServerSampleSize = audio_bytes_per_sample(mServerConfig.format);
-// QTI_BEGIN: 2022-04-01: Audio: av: fix compress capture with AudioRecord
-    } else {
-        mServerFrameSize = mServerSampleSize = sizeof(uint8_t);
-    }
-// QTI_END: 2022-04-01: Audio: av: fix compress capture with AudioRecord
+    mServerSampleSize = audio_bytes_per_sample(mServerConfig.format);
     mHalSampleRate = output.halConfig.sample_rate;
     mHalChannelCount = audio_channel_count_from_in_mask(output.halConfig.channel_mask);
     mHalFormat = output.halConfig.format;

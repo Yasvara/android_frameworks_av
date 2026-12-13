@@ -328,6 +328,39 @@ size_t AudioOutputDescriptor::sameExclusivePreferredDevicesCount() const
     return count;
 }
 
+bool AudioOutputDescriptor::isLastActiveClientWithPreferredDevice(
+        const sp<TrackClientDescriptor>& client) const
+{
+    if (client == nullptr || !client->hasPreferredDevice()) {
+        return false;
+    }
+    ALOGV("%s: checking client %p, preferredDevice %d",
+          __func__, client.get(), client->preferredDeviceId());
+    if (client->isPreferredDeviceForExclusiveUse()) {
+        // For exclusive-use preferred devices, the client is the last active client if:
+        // - sameExclusivePreferredDevicesCount() returns less than 2 (meaning this is the
+        //   only active exclusive preferred device client on the output).
+        return sameExclusivePreferredDevicesCount() < 2;
+    } else {
+        // For standard shared preferred devices, the client is the last active client if:
+        // - there is no other active client on this output sharing the same preferred device.
+        for (const auto &activeClient : getClientIterable()) {
+            ALOGV("%s: client loop: activeClient %p, active %d, hasPref %d, prefDevice %d",
+                  __func__, activeClient.get(), activeClient->active(),
+                  activeClient->hasPreferredDevice(), activeClient->preferredDeviceId());
+            if (activeClient->active() && activeClient != client &&
+                    activeClient->hasPreferredDevice() &&
+                    activeClient->preferredDeviceId() == client->preferredDeviceId()) {
+                ALOGV("%s: found matching client %p, returning false",
+                      __func__, activeClient.get());
+                return false;
+            }
+        }
+        ALOGV("%s: no matching client found, returning true", __func__);
+        return true;
+    }
+}
+
 bool AudioOutputDescriptor::isAnyActive(VolumeSource volumeSourceToIgnore) const
 {
     return std::find_if(begin(mActiveClients), end(mActiveClients),
@@ -387,7 +420,7 @@ void AudioOutputDescriptor::log(const char* indent)
 SwAudioOutputDescriptor::SwAudioOutputDescriptor(const sp<IOProfile>& profile,
                                                  AudioPolicyClientInterface *clientInterface)
     : AudioOutputDescriptor(profile, clientInterface),
-    mProfile(profile), mLatency(0),
+    mProfile(profile), mIoHandle(AUDIO_IO_HANDLE_NONE), mLatency(0),
     mOutput1(0), mOutput2(0), mDirectOpenCount(0),
     mDirectClientSession(AUDIO_SESSION_NONE)
 {
@@ -1110,31 +1143,6 @@ audio_io_handle_t SwAudioOutputCollection::getA2dpOutput() const
     return 0;
 }
 
-// QTI_BEGIN: 2018-03-23: Audio: Check if A2DP playback happens via primary output
-bool SwAudioOutputCollection::isA2dpOnPrimary() const
-{
-    sp<SwAudioOutputDescriptor> primaryOutput = getPrimaryOutput();
-
-    if ((primaryOutput != NULL) && (primaryOutput->mProfile != NULL)
-// QTI_END: 2018-03-23: Audio: Check if A2DP playback happens via primary output
-        && (primaryOutput->mProfile->getModule() != NULL)) {
-// QTI_BEGIN: 2018-03-23: Audio: Check if A2DP playback happens via primary output
-        Vector <sp<IOProfile>> primaryOutputProfiles =
-// QTI_END: 2018-03-23: Audio: Check if A2DP playback happens via primary output
-            primaryOutput->mProfile->getModule()->mOutputProfiles;
-// QTI_BEGIN: 2018-03-23: Audio: Check if A2DP playback happens via primary output
-        for (size_t j = 0; j < primaryOutputProfiles.size(); j++) {
-// QTI_END: 2018-03-23: Audio: Check if A2DP playback happens via primary output
-            if (primaryOutputProfiles[j]->supportsDeviceTypes(getAudioDeviceOutAllA2dpSet())) {
-// QTI_BEGIN: 2018-03-23: Audio: Check if A2DP playback happens via primary output
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-// QTI_END: 2018-03-23: Audio: Check if A2DP playback happens via primary output
 bool SwAudioOutputCollection::isA2dpOffloadedOnPrimary() const
 {
     sp<SwAudioOutputDescriptor> primaryOutput = getPrimaryOutput();

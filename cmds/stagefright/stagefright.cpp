@@ -758,9 +758,7 @@ static void dumpCodecDetails(bool queryDecoders) {
                         mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_HEVC)  ? asString_HEVCProfile(pl.mProfile) :
                         mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_VP9)   ? asString_VP9Profile(pl.mProfile) :
                         mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_AV1)   ? asString_AV1Profile(pl.mProfile) :
-// QTI_BEGIN: 2024-09-12: Video: av: Map HEVC profiles for MVHEVC mimeType
-                        mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_MVHEVC) ? asString_HEVCProfile(pl.mProfile) :
-// QTI_END: 2024-09-12: Video: av: Map HEVC profiles for MVHEVC mimeType
+                        mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_DOLBY_VISION) ? asString_DolbyVisionProfile(pl.mProfile) :
                         mediaType.equalsIgnoreCase(MIMETYPE_AUDIO_AC4)   ? asString_AC4Profile(pl.mProfile) : "??";
                     const char *niceLevel =
                         mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_MPEG2) ? asString_MPEG2Level(pl.mLevel) :
@@ -772,9 +770,6 @@ static void dumpCodecDetails(bool queryDecoders) {
                         mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_VP9)   ? asString_VP9Level(pl.mLevel) :
                         mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_AV1)   ? asString_AV1Level(pl.mLevel) :
                         mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_DOLBY_VISION) ? asString_DolbyVisionLevel(pl.mLevel) :
-// QTI_BEGIN: 2024-09-12: Video: av: Map HEVC profiles for MVHEVC mimeType
-                        mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_MVHEVC) ? asString_HEVCTierLevel(pl.mLevel) :
-// QTI_END: 2024-09-12: Video: av: Map HEVC profiles for MVHEVC mimeType
                         mediaType.equalsIgnoreCase(MIMETYPE_AUDIO_AC4)   ? asString_AC4Level(pl.mLevel) :
                         "??";
 

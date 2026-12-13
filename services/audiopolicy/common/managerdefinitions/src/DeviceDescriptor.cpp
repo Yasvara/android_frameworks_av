@@ -23,13 +23,10 @@
 #include <audio_utils/string.h>
 #include <media/AudioParameter.h>
 #include <media/TypeConverter.h>
+#include <policy.h>
 #include <AudioPolicyInterface.h>
 #include "DeviceDescriptor.h"
-#include "TypeConverter.h"
 #include "HwModule.h"
-// QTI_BEGIN: 2025-07-14: Audio: audiopolicy: select last connected device from same type of devices
-#include <unordered_set>
-// QTI_END: 2025-07-14: Audio: audiopolicy: select last connected device from same type of devices
 
 namespace android {
 
@@ -303,7 +300,6 @@ ssize_t DeviceVector::add(const sp<DeviceDescriptor>& item)
         ALOGW("DeviceVector::add device %08x already in", item->type());
         ret = -1;
     }
-
     return ret;
 }
 
@@ -400,19 +396,11 @@ DeviceVector DeviceVector::getDevicesFromTypes(const DeviceTypeSet& types) const
     if (types.empty()) {
         return devices;
     }
-// QTI_BEGIN: 2025-07-14: Audio: audiopolicy: select last connected device from same type of devices
-    std::unordered_set<audio_devices_t> foundType;
-// QTI_END: 2025-07-14: Audio: audiopolicy: select last connected device from same type of devices
     for (size_t i = 0; i < size(); i++) {
-// QTI_BEGIN: 2025-07-14: Audio: audiopolicy: select last connected device from same type of devices
-        if (types.count(itemAt(i)->type()) != 0 && (foundType.count(itemAt(i)->type()) == 0)) {
-// QTI_END: 2025-07-14: Audio: audiopolicy: select last connected device from same type of devices
+        if (types.count(itemAt(i)->type()) != 0) {
             devices.add(itemAt(i));
-// QTI_BEGIN: 2025-07-14: Audio: audiopolicy: select last connected device from same type of devices
-            foundType.insert(itemAt(i)->type());
-            ALOGV("DeviceVector::%s() for type %08x address %s",
-                    __func__, itemAt(i)->type(), itemAt(i)->address().c_str());
-// QTI_END: 2025-07-14: Audio: audiopolicy: select last connected device from same type of devices
+            ALOGV("DeviceVector::%s() for type %08x found %p",
+                    __func__, itemAt(i)->type(), itemAt(i).get());
         }
     }
     return devices;

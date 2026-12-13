@@ -19,6 +19,7 @@
 #include <set>
 #include <string>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
@@ -28,10 +29,12 @@
 #include <Serializer.h>
 #include <android-base/file.h>
 #include <android-base/properties.h>
+#include <android-base/unique_fd.h>
 #include <android/content/AttributionSourceState.h>
 #include <android_media_audiopolicy.h>
 #include <com_android_media_audio.h>
 #include <com_android_media_audioserver.h>
+#include <cutils/ashmem.h>
 #include <cutils/multiuser.h>
 #include <cutils/properties.h>
 #include <flag_macros.h>
@@ -48,7 +51,10 @@
 #include "AudioPolicyManagerTestClient.h"
 #include "AudioPolicyTestClient.h"
 #include "AudioPolicyTestManager.h"
+#include "AudioAidlTestConfigs.h"
+#include "AudioRoutingCache.h"
 #include "test_execution_tracer.h"
+#include "AudioAidlTestConstants.h"
 #include "IOProfile.h"
 
 using namespace android;
@@ -102,6 +108,13 @@ AttributionSourceState createAttributionSourceState(uid_t uid) {
     attributionSourceState.uid = uid;
     attributionSourceState.token = sp<BBinder>::make();
     return attributionSourceState;
+}
+
+sp<HwModule> findModule(const HwModuleCollection& modules, const std::string& name) {
+    for (const auto& m : modules) {
+        if (m->getName() == name) return m;
+    }
+    return nullptr;
 }
 } // namespace
 
@@ -244,6 +257,95 @@ TEST_F(AudioPolicyProfileSelectionTest, HigherFormatBeatsLowerFormatWithHigherCh
     expectPickedProfile(profile, 48000, AUDIO_CHANNEL_OUT_STEREO, AUDIO_FORMAT_PCM_24_BIT_PACKED);
 }
 
+TEST(AudioPolicyConfigTest, LoadFromAidlPrimaryOnly) {
+    auto aidlConfig = AudioAidlTestConfigs::createPrimaryOnlyConfig();
+
+    auto aidlConfigLoaded = AudioPolicyConfig::loadFromApmAidlConfigWithFallback(aidlConfig);
+    ASSERT_NE(nullptr, aidlConfigLoaded);
+    EXPECT_EQ(AudioPolicyConfig::kAidlConfigSource, aidlConfigLoaded->getSource());
+
+    // Verify loaded config properties
+    EXPECT_EQ("default", aidlConfigLoaded->getEngineLibraryNameSuffix());
+
+    const auto& modules = aidlConfigLoaded->getHwModules();
+    ASSERT_EQ(1, modules.size());
+    EXPECT_STREQ(test::kPrimaryModuleName, modules[0]->getName());
+
+    const auto& outDevices = aidlConfigLoaded->getOutputDevices();
+    ASSERT_EQ(1, outDevices.size());
+    EXPECT_EQ(AUDIO_DEVICE_OUT_SPEAKER, outDevices[0]->type());
+
+    const auto& inDevices = aidlConfigLoaded->getInputDevices();
+    ASSERT_EQ(1, inDevices.size());
+    EXPECT_EQ(AUDIO_DEVICE_IN_BUILTIN_MIC, inDevices[0]->type());
+
+    ASSERT_NE(nullptr, aidlConfigLoaded->getDefaultOutputDevice());
+    EXPECT_EQ(AUDIO_DEVICE_OUT_SPEAKER, aidlConfigLoaded->getDefaultOutputDevice()->type());
+
+    // Verify AudioPolicyManager initialization
+    AudioPolicyManagerTestClient client;
+    AudioPolicyTestManager manager(aidlConfigLoaded, &client);
+    ASSERT_EQ(NO_ERROR, manager.initialize());
+    ASSERT_EQ(NO_ERROR, manager.initCheck());
+}
+
+TEST(AudioPolicyConfigTest, LoadFromAidlWithBluetooth) {
+    auto aidlConfig = AudioAidlTestConfigs::createBluetoothConfig();
+
+    auto aidlConfigLoaded = AudioPolicyConfig::loadFromApmAidlConfigWithFallback(aidlConfig);
+    ASSERT_NE(nullptr, aidlConfigLoaded);
+    EXPECT_EQ(AudioPolicyConfig::kAidlConfigSource, aidlConfigLoaded->getSource());
+
+    // Verify loaded config properties
+    const auto& modules = aidlConfigLoaded->getHwModules();
+    ASSERT_EQ(2, modules.size());
+
+    EXPECT_NE(nullptr, findModule(modules, test::kPrimaryModuleName));
+    EXPECT_NE(nullptr, findModule(modules, test::kBluetoothModuleName));
+
+    // Attached devices: Speaker only. BTS A2DP Out has connection "bt-a2dp" so it is not attached.
+    const auto& outDevices = aidlConfigLoaded->getOutputDevices();
+    ASSERT_EQ(1, outDevices.size());
+    EXPECT_EQ(AUDIO_DEVICE_OUT_SPEAKER, outDevices[0]->type());
+
+    // Verify AudioPolicyManager initialization
+    AudioPolicyManagerTestClient client;
+    AudioPolicyTestManager manager(aidlConfigLoaded, &client);
+    ASSERT_EQ(NO_ERROR, manager.initialize());
+    ASSERT_EQ(NO_ERROR, manager.initCheck());
+}
+
+TEST(AudioPolicyConfigTest, LoadFromAidlWithRemoteSubmix) {
+    auto aidlConfig = AudioAidlTestConfigs::createRemoteSubmixConfig();
+
+    auto aidlConfigLoaded = AudioPolicyConfig::loadFromApmAidlConfigWithFallback(aidlConfig);
+    ASSERT_NE(nullptr, aidlConfigLoaded);
+    EXPECT_EQ(AudioPolicyConfig::kAidlConfigSource, aidlConfigLoaded->getSource());
+
+    // Verify loaded config properties
+    const auto& modules = aidlConfigLoaded->getHwModules();
+    ASSERT_EQ(2, modules.size());
+
+    EXPECT_NE(nullptr, findModule(modules, test::kPrimaryModuleName));
+    EXPECT_NE(nullptr, findModule(modules, test::kRemoteSubmixModuleName));
+
+    // Attached outputs: Speaker only. Remote Submix Out is not attached.
+    const auto& outDevices = aidlConfigLoaded->getOutputDevices();
+    ASSERT_EQ(1, outDevices.size());
+    EXPECT_EQ(AUDIO_DEVICE_OUT_SPEAKER, outDevices[0]->type());
+
+    // Attached inputs: Remote Submix In only (no primary inputs in this config).
+    const auto& inDevices = aidlConfigLoaded->getInputDevices();
+    ASSERT_EQ(1, inDevices.size());
+    EXPECT_EQ(AUDIO_DEVICE_IN_REMOTE_SUBMIX, inDevices[0]->type());
+
+    // Verify AudioPolicyManager initialization
+    AudioPolicyManagerTestClient client;
+    AudioPolicyTestManager manager(aidlConfigLoaded, &client);
+    ASSERT_EQ(NO_ERROR, manager.initialize());
+    ASSERT_EQ(NO_ERROR, manager.initCheck());
+}
+
 TEST(AudioPolicyManagerTestInit, EngineFailure) {
     AudioPolicyTestClient client;
     auto config = AudioPolicyConfig::createWritableForTests();
@@ -337,6 +439,7 @@ class AudioPolicyManagerTest : public testing::Test {
     sp<AudioPolicyConfig> mConfig;
     std::unique_ptr<AudioPolicyManagerTestClient> mClient;
     std::unique_ptr<AudioPolicyTestManager> mManager;
+    ::android::base::unique_fd mRoutingCacheFd;
 
     static const std::string sTestEngineConfig;
 };
@@ -349,6 +452,13 @@ void AudioPolicyManagerTest::SetUp() {
     ASSERT_NO_FATAL_FAILURE(SetUpManagerConfig());  // Subclasses may want to customize the config.
     mManager.reset(new AudioPolicyTestManager(mConfig, mClient.get(), getEngineConfigFilePath()));
     ASSERT_EQ(NO_ERROR, mManager->initialize());
+    mRoutingCacheFd.reset(
+            ashmem_create_region("AudioRoutingCache",
+                                 sizeof(AudioRoutingStateQueueLayout)));
+    if (mRoutingCacheFd.get() >= 0) {
+        ashmem_set_prot_region(mRoutingCacheFd.get(), PROT_READ | PROT_WRITE);
+        mManager->initRoutingCache(mRoutingCacheFd.get());
+    }
     ASSERT_EQ(NO_ERROR, mManager->initCheck());
 }
 
@@ -1183,6 +1293,169 @@ TEST_F(AudioPolicyManagerTestWithConfigurationFile, HandleDeviceConfigChange) {
     }
 }
 
+TEST_F(AudioPolicyManagerTestWithConfigurationFile, DisconnectUnroutedDeviceDoesNotForceUpdate) {
+    // 1. Start Client 1 on default device (Speaker)
+    // Get speaker device port ID
+    auto devices = mManager->getAvailableOutputDevices();
+    audio_port_handle_t speakerDevicePortId = AUDIO_PORT_HANDLE_NONE;
+    for (auto device : devices) {
+        if (device->type() == AUDIO_DEVICE_OUT_SPEAKER) {
+            speakerDevicePortId = device->getId();
+            break;
+        }
+    }
+    ASSERT_NE(AUDIO_PORT_HANDLE_NONE, speakerDevicePortId);
+
+    audio_port_handle_t speakerPortId = AUDIO_PORT_HANDLE_NONE;
+    audio_io_handle_t mediaOutput = AUDIO_IO_HANDLE_NONE;
+    DeviceIdVector selectedDeviceIds = { speakerDevicePortId };
+    audio_attributes_t sMediaAttr = AUDIO_ATTRIBUTES_INITIALIZER;
+    sMediaAttr.usage = AUDIO_USAGE_MEDIA;
+
+    ASSERT_NO_FATAL_FAILURE(getOutputForAttr(&selectedDeviceIds, AUDIO_FORMAT_PCM_16_BIT,
+                                             AUDIO_CHANNEL_OUT_STEREO, 48000,
+                                             AUDIO_OUTPUT_FLAG_NONE,
+                                             &mediaOutput, &speakerPortId, sMediaAttr));
+    bool muted{};
+    float volume{};
+    ASSERT_EQ(NO_ERROR, mManager->startOutput(speakerPortId, &volume, &muted));
+
+    // 2. Connect REMOTE_SUBMIX
+    EXPECT_EQ(NO_ERROR, mManager->setDeviceConnectionState(AUDIO_DEVICE_OUT_REMOTE_SUBMIX,
+                                                           AUDIO_POLICY_DEVICE_STATE_AVAILABLE,
+                                                           "0", "", AUDIO_FORMAT_DEFAULT));
+
+    // Get submix device port ID
+    devices = mManager->getAvailableOutputDevices();
+    audio_port_handle_t submixDevicePortId = AUDIO_PORT_HANDLE_NONE;
+    for (auto device : devices) {
+        if (device->type() == AUDIO_DEVICE_OUT_REMOTE_SUBMIX) {
+            submixDevicePortId = device->getId();
+            break;
+        }
+    }
+    ASSERT_NE(AUDIO_PORT_HANDLE_NONE, submixDevicePortId);
+
+    // 3. Start Client 2 explicitly routed to REMOTE_SUBMIX
+    audio_port_handle_t submixClientPortId = AUDIO_PORT_HANDLE_NONE;
+    audio_io_handle_t submixOutput = AUDIO_IO_HANDLE_NONE;
+    DeviceIdVector submixSelectedDeviceIds = { submixDevicePortId };
+    ASSERT_NO_FATAL_FAILURE(getOutputForAttr(&submixSelectedDeviceIds, AUDIO_FORMAT_PCM_16_BIT,
+                                             AUDIO_CHANNEL_OUT_STEREO, 48000,
+                                             AUDIO_OUTPUT_FLAG_NONE,
+                                             &submixOutput, &submixClientPortId, sMediaAttr));
+    ASSERT_EQ(NO_ERROR, mManager->startOutput(submixClientPortId, &volume, &muted));
+
+    // Reset counters before disconnection
+    mClient->resetInvalidateTracksCounter();
+
+    // 4. Disconnect REMOTE_SUBMIX
+    EXPECT_EQ(NO_ERROR, mManager->setDeviceConnectionState(AUDIO_DEVICE_OUT_REMOTE_SUBMIX,
+                                                           AUDIO_POLICY_DEVICE_STATE_UNAVAILABLE,
+                                                           "0", "", AUDIO_FORMAT_DEFAULT));
+
+    // 5. Verify the speaker track was NOT invalidated
+    auto invalidatedPorts = mClient->getInvalidatedTrackPortIds();
+    EXPECT_THAT(invalidatedPorts, ::testing::Not(::testing::Contains(speakerPortId)));
+    EXPECT_THAT(invalidatedPorts, ::testing::Contains(submixClientPortId));
+}
+
+TEST_F(AudioPolicyManagerTest, SelectOutputForAmbisonicsChannelMask) {
+    if (!com::android::media::audioserver::ambisonics_updownmix()) {
+        GTEST_SKIP() << "ambisonics_updownmix flag disabled";
+    }
+
+    sp<OutputProfile> outProfile3D = new OutputProfile("ambisonics_3d");
+    sp<AudioProfile> acn3DProfile = new AudioProfile(
+            AUDIO_FORMAT_PCM_16_BIT, AUDIO_CHANNEL_ACN_ORDER_3, k48000SamplingRate);
+    outProfile3D->addAudioProfile(acn3DProfile);
+
+    sp<OutputProfile> outProfileHrz = new OutputProfile("ambisonics_hrz");
+    sp<AudioProfile> acnHrzProfile = new AudioProfile(
+            AUDIO_FORMAT_PCM_16_BIT, AUDIO_CHANNEL_ACN_ORDER_5_HRZ, k48000SamplingRate);
+    outProfileHrz->addAudioProfile(acnHrzProfile);
+
+    const unsigned int kConfigMask = AUDIO_PORT_CONFIG_CHANNEL_MASK | AUDIO_PORT_CONFIG_FORMAT |
+            AUDIO_PORT_CONFIG_SAMPLE_RATE;
+
+    sp<SwAudioOutputDescriptor> outDesc3D =
+            new SwAudioOutputDescriptor(outProfile3D, mClient.get());
+    struct audio_port_config config3D = {
+            .sample_rate = k48000SamplingRate,
+            .channel_mask = AUDIO_CHANNEL_ACN_ORDER_3,
+            .format = AUDIO_FORMAT_PCM_16_BIT,
+            .config_mask = kConfigMask,
+    };
+    outDesc3D->applyAudioPortConfig(&config3D);
+    const audio_io_handle_t handle3D = 101;
+    mManager->getOutputs().add(handle3D, outDesc3D);
+
+    sp<SwAudioOutputDescriptor> outDescHrz =
+            new SwAudioOutputDescriptor(outProfileHrz, mClient.get());
+    struct audio_port_config configHrz = {
+            .sample_rate = k48000SamplingRate,
+            .channel_mask = AUDIO_CHANNEL_ACN_ORDER_5_HRZ,
+            .format = AUDIO_FORMAT_PCM_16_BIT,
+            .config_mask = kConfigMask,
+    };
+    outDescHrz->applyAudioPortConfig(&configHrz);
+    const audio_io_handle_t handleHrz = 102;
+    mManager->getOutputs().add(handleHrz, outDescHrz);
+
+    sp<OutputProfile> outProfilePos = new OutputProfile("positional_5point1");
+    sp<AudioProfile> posProfile = new AudioProfile(
+            AUDIO_FORMAT_PCM_16_BIT, AUDIO_CHANNEL_OUT_5POINT1, k48000SamplingRate);
+    outProfilePos->addAudioProfile(posProfile);
+
+    sp<SwAudioOutputDescriptor> outDescPos =
+            new SwAudioOutputDescriptor(outProfilePos, mClient.get());
+    struct audio_port_config configPos = {
+            .sample_rate = k48000SamplingRate,
+            .channel_mask = AUDIO_CHANNEL_OUT_5POINT1,
+            .format = AUDIO_FORMAT_PCM_16_BIT,
+            .config_mask = kConfigMask,
+    };
+    outDescPos->applyAudioPortConfig(&configPos);
+    const audio_io_handle_t handlePos = 103;
+    mManager->getOutputs().add(handlePos, outDescPos);
+
+    const std::set<audio_io_handle_t> candidateOutputs = { handle3D, handleHrz, handlePos };
+
+    // 1. Select output for 3D ACN order 1 (AUDIO_CHANNEL_ACN_ORDER_1, 4 channels)
+    // Must select handle3D (3D ACN order 3 descriptor)
+    audio_io_handle_t selected3D = mManager->selectOutput(
+            candidateOutputs, AUDIO_OUTPUT_FLAG_NONE, AUDIO_FORMAT_PCM_16_BIT,
+            AUDIO_CHANNEL_ACN_ORDER_1, k48000SamplingRate);
+    EXPECT_EQ(handle3D, selected3D);
+
+    // 2. Select output for horizontal 2D ACN order 2 (AUDIO_CHANNEL_ACN_ORDER_2_HRZ, 5 channels)
+    // Must select handleHrz (2D horizontal ACN order 5 descriptor)
+    audio_io_handle_t selectedHrz = mManager->selectOutput(
+            candidateOutputs, AUDIO_OUTPUT_FLAG_NONE, AUDIO_FORMAT_PCM_16_BIT,
+            AUDIO_CHANNEL_ACN_ORDER_2_HRZ, k48000SamplingRate);
+    EXPECT_EQ(handleHrz, selectedHrz);
+
+    // 3. Verify positional output (handlePos) does not match ACN request when only positional
+    // output is available
+    const std::set<audio_io_handle_t> positionalOnly = { handlePos };
+    audio_io_handle_t selectedAcnOnPositional = mManager->selectOutput(
+            positionalOnly, AUDIO_OUTPUT_FLAG_NONE, AUDIO_FORMAT_PCM_16_BIT,
+            AUDIO_CHANNEL_ACN_ORDER_1, k48000SamplingRate);
+    EXPECT_EQ(handlePos, selectedAcnOnPositional);
+    // Criteria[2] and Criteria[3] should be 0 because ACN mask cannot match positional output
+    // bestOutput defaults to *outputs.begin() when no criteria match, but channel matching criteria
+    // should not match
+    const std::set<audio_io_handle_t> acnOnly = { handle3D, handleHrz };
+    audio_io_handle_t selectedPosOnAcn = mManager->selectOutput(
+            acnOnly, AUDIO_OUTPUT_FLAG_NONE, AUDIO_FORMAT_PCM_16_BIT,
+            AUDIO_CHANNEL_OUT_5POINT1, k48000SamplingRate);
+    EXPECT_EQ(handle3D, selectedPosOnAcn);
+
+    mManager->getOutputs().removeItem(handle3D);
+    mManager->getOutputs().removeItem(handleHrz);
+    mManager->getOutputs().removeItem(handlePos);
+}
+
 TEST_F(AudioPolicyManagerTestWithConfigurationFile, PreferredMixerAttributes) {
     mClient->addSupportedFormat(AUDIO_FORMAT_PCM_16_BIT);
     mClient->addSupportedChannelMask(AUDIO_CHANNEL_OUT_STEREO);
@@ -1985,6 +2258,7 @@ TEST_F(AudioPolicyManagerTestWithConfigurationFile, GetFlushFromFrameSupport) {
             AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD | AUDIO_OUTPUT_FLAG_NON_BLOCKING);
     const audio_output_flags_t mmapOffloadFlags = static_cast<audio_output_flags_t>(
             AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD | AUDIO_OUTPUT_FLAG_MMAP_NOIRQ);
+    const audio_output_flags_t fastFlags = AUDIO_OUTPUT_FLAG_FAST;
 
     FlushFromFrameSupport support = FlushFromFrameSupport::UNSUPPORTED;
     // Current routing is on speaker, which doesn't support offload, should return unsupported.
@@ -2004,22 +2278,18 @@ TEST_F(AudioPolicyManagerTestWithConfigurationFile, GetFlushFromFrameSupport) {
                                                            AUDIO_POLICY_DEVICE_STATE_AVAILABLE,
                                                            "", "", AUDIO_FORMAT_DEFAULT));
 
-    // Pcm 16 bit is currently supported for flushFromFrame.
-    // TODO: b/497353630 - remove this check when classic PCM Offload
-    // supports flushFromFrame.
-    bool useMmapForPcmOffload = false;
-    EXPECT_EQ(NO_ERROR, mManager->useMmapForPcmOffload(&useMmapForPcmOffload));
+    // Pcm 16 bit is currently supported for flushFromFrame
 
     for (const auto flags : {offloadFlags, mmapOffloadFlags}) {
-        support = FlushFromFrameSupport::UNSUPPORTED;
-        const bool inMmap = ((flags & AUDIO_OUTPUT_FLAG_MMAP_NOIRQ) || useMmapForPcmOffload);
-        const auto expectedSupport = inMmap // only MMap currently supported
-                ? FlushFromFrameSupport::SUPPORTED : FlushFromFrameSupport::UNSUPPORTED;
-
         EXPECT_EQ(NO_ERROR,
                   mManager->getFlushFromFrameSupport(pcm16Bit, mediaAttr, uid, flags, &support));
-        EXPECT_EQ(expectedSupport, support);
+        EXPECT_EQ(FlushFromFrameSupport::SUPPORTED, support);
     }
+
+    support = FlushFromFrameSupport::SUPPORTED;
+    EXPECT_EQ(NO_ERROR,
+              mManager->getFlushFromFrameSupport(pcm16Bit, mediaAttr, uid, fastFlags, &support));
+    EXPECT_EQ(FlushFromFrameSupport::UNSUPPORTED, support);
 
     // For MP3 and PCM32 bit, flushFromFrame is not supported.
     for (const auto& config : {pcm32Bit, mp3}) {
@@ -2282,6 +2552,56 @@ TEST_F(AudioPolicyManagerTestDynamicPolicy, UnregisterPolicyMixes) {
     // the same policy mixes as they are not registered.
     ret = mManager->unregisterPolicyMixes(mAudioMixes);
     ASSERT_EQ(INVALID_OPERATION, ret);
+}
+
+TEST_F(AudioPolicyManagerTestDynamicPolicy,
+       RemoteSubmixConnectAndDisconnectInvalidatesActiveTrack) {
+    audio_port_handle_t speakerPortId = AUDIO_PORT_HANDLE_NONE;
+    audio_io_handle_t mediaOutput = AUDIO_IO_HANDLE_NONE;
+    audio_attributes_t sMediaAttr = AUDIO_ATTRIBUTES_INITIALIZER;
+    sMediaAttr.usage = AUDIO_USAGE_MEDIA;
+    DeviceIdVector selectedDeviceIds = {};
+
+    ASSERT_NO_FATAL_FAILURE(getOutputForAttr(&selectedDeviceIds, AUDIO_FORMAT_PCM_16_BIT,
+                                             AUDIO_CHANNEL_OUT_STEREO, k48000SamplingRate,
+                                             AUDIO_OUTPUT_FLAG_NONE,
+                                             &mediaOutput, &speakerPortId, sMediaAttr));
+    bool muted{};
+    float volume{};
+    ASSERT_EQ(NO_ERROR, mManager->startOutput(speakerPortId, &volume, &muted));
+
+    mClient->resetInvalidateTracksCounter();
+
+    audio_config_t audioConfig = AUDIO_CONFIG_INITIALIZER;
+    audioConfig.channel_mask = AUDIO_CHANNEL_OUT_STEREO;
+    audioConfig.format = AUDIO_FORMAT_PCM_16_BIT;
+    audioConfig.sample_rate = k48000SamplingRate;
+
+    std::vector<AudioMixMatchCriterion> mixMatchCriteria = {
+        createUsageCriterion(AUDIO_USAGE_MEDIA)};
+
+    ASSERT_NO_FATAL_FAILURE(addPolicyMixAndStartInputForLoopback(
+            MIX_TYPE_PLAYERS, MIX_ROUTE_FLAG_LOOP_BACK, AUDIO_DEVICE_OUT_REMOTE_SUBMIX,
+            mMixAddress, audioConfig, mixMatchCriteria));
+
+    auto invalidatedPortsOnConnect = mClient->getInvalidatedTrackPortIds();
+    EXPECT_THAT(invalidatedPortsOnConnect, ::testing::Contains(speakerPortId));
+
+    audio_port_handle_t submixPortId = AUDIO_PORT_HANDLE_NONE;
+    audio_io_handle_t submixOutput = AUDIO_IO_HANDLE_NONE;
+    DeviceIdVector submixDeviceIds = {};
+    ASSERT_NO_FATAL_FAILURE(getOutputForAttr(&submixDeviceIds, AUDIO_FORMAT_PCM_16_BIT,
+                                             AUDIO_CHANNEL_OUT_STEREO, k48000SamplingRate,
+                                             AUDIO_OUTPUT_FLAG_NONE,
+                                             &submixOutput, &submixPortId, sMediaAttr));
+    ASSERT_EQ(NO_ERROR, mManager->startOutput(submixPortId, &volume, &muted));
+
+    mClient->resetInvalidateTracksCounter();
+
+    clearPolicyMix();
+
+    auto invalidatedPortsOnDisconnect = mClient->getInvalidatedTrackPortIds();
+    EXPECT_THAT(invalidatedPortsOnDisconnect, ::testing::Contains(submixPortId));
 }
 
 TEST_F(AudioPolicyManagerTestDynamicPolicy, RegisterPolicyWithConsistentMixSucceeds) {
@@ -4425,6 +4745,288 @@ TEST_F(AudioPolicyManagerPhoneTest, VibrationUsagesMapToTtsStrategy) {
     }
 }
 
+TEST_F(AudioPolicyManagerPhoneTest, IdleVoipOutputDoesNotForceRepatchingInNormalMode) {
+    mManager->setPhoneState(AUDIO_MODE_IN_COMMUNICATION);
+
+    audio_attributes_t callAttr = AUDIO_ATTRIBUTES_INITIALIZER;
+    callAttr.content_type = AUDIO_CONTENT_TYPE_SPEECH;
+    callAttr.usage = AUDIO_USAGE_VOICE_COMMUNICATION;
+
+    audio_io_handle_t output = AUDIO_IO_HANDLE_NONE;
+    audio_port_handle_t portId = AUDIO_PORT_HANDLE_NONE;
+    DeviceIdVector selectedDeviceIds;
+
+    ASSERT_NO_FATAL_FAILURE(getOutputForAttr(&selectedDeviceIds,
+                                             AUDIO_FORMAT_PCM_16_BIT,
+                                             AUDIO_CHANNEL_OUT_STEREO,
+                                             k48000SamplingRate,
+                                             AUDIO_OUTPUT_FLAG_VOIP_RX,
+                                             &output,
+                                             &portId,
+                                             callAttr,
+                                             AUDIO_SESSION_NONE));
+
+    float volume;
+    bool muted;
+    ASSERT_EQ(NO_ERROR, mManager->startOutput(portId, &volume, &muted));
+    const auto outputDesc = mManager->getOutputs().valueFor(output);
+    ASSERT_NE(nullptr, outputDesc);
+    const audio_patch_handle_t initialPatchHandle = outputDesc->getPatchHandle();
+    EXPECT_NE(AUDIO_PATCH_HANDLE_NONE, initialPatchHandle);
+    EXPECT_EQ(1u, outputDesc->devices().size());
+    EXPECT_TRUE(outputDesc->devices().containsDeviceWithType(AUDIO_DEVICE_OUT_EARPIECE));
+
+    // Stop output (becomes idle)
+    ASSERT_EQ(NO_ERROR, mManager->stopOutput(portId));
+    EXPECT_FALSE(outputDesc->isActive());
+
+    const size_t patchUpdateCountBefore = mClient->getAudioPortListUpdateCount();
+
+    // Transition phone state back to NORMAL mode
+    mManager->setPhoneState(AUDIO_MODE_NORMAL);
+
+    // Verify that because the output is idle and target device is unchanged,
+    // no new audio patch was forced and the routed device remains exclusively earpiece
+    EXPECT_EQ(patchUpdateCountBefore, mClient->getAudioPortListUpdateCount());
+    EXPECT_EQ(initialPatchHandle, outputDesc->getPatchHandle());
+    EXPECT_EQ(1u, outputDesc->devices().size());
+    EXPECT_TRUE(outputDesc->devices().containsDeviceWithType(AUDIO_DEVICE_OUT_EARPIECE));
+
+    mManager->releaseOutput(portId);
+}
+
+TEST_F(AudioPolicyManagerPhoneTest,
+       IdleScoOutputClearsPreferredRoleAndTransitionsToNormalMode) {
+    const std::string kScoAddress = "00:11:22:33:44:55";
+    const std::string kScoName = "BT SCO Headset";
+    ASSERT_EQ(NO_ERROR, mManager->setDeviceConnectionState(
+            AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET, AUDIO_POLICY_DEVICE_STATE_AVAILABLE,
+            kScoAddress.c_str(), kScoName.c_str(), AUDIO_FORMAT_DEFAULT));
+
+    const product_strategy_t phoneStrategy =
+            mManager->getStrategyForStream(AUDIO_STREAM_VOICE_CALL, 0);
+    const AudioDeviceTypeAddrVector preferredDevices = {
+            AudioDeviceTypeAddr(AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET, kScoAddress)};
+    ASSERT_EQ(NO_ERROR, mManager->setDevicesRoleForStrategy(
+            phoneStrategy, DEVICE_ROLE_PREFERRED, preferredDevices));
+
+    mManager->setPhoneState(AUDIO_MODE_IN_COMMUNICATION);
+
+    audio_attributes_t callAttr = AUDIO_ATTRIBUTES_INITIALIZER;
+    callAttr.content_type = AUDIO_CONTENT_TYPE_SPEECH;
+    callAttr.usage = AUDIO_USAGE_VOICE_COMMUNICATION;
+
+    audio_io_handle_t output = AUDIO_IO_HANDLE_NONE;
+    audio_port_handle_t portId = AUDIO_PORT_HANDLE_NONE;
+    DeviceIdVector selectedDeviceIds;
+
+    ASSERT_NO_FATAL_FAILURE(getOutputForAttr(&selectedDeviceIds,
+                                             AUDIO_FORMAT_PCM_16_BIT,
+                                             AUDIO_CHANNEL_OUT_STEREO,
+                                             k48000SamplingRate,
+                                             AUDIO_OUTPUT_FLAG_VOIP_RX,
+                                             &output,
+                                             &portId,
+                                             callAttr,
+                                             AUDIO_SESSION_NONE));
+
+    float volume;
+    bool muted;
+    ASSERT_EQ(NO_ERROR, mManager->startOutput(portId, &volume, &muted));
+    const auto outputDesc = mManager->getOutputs().valueFor(output);
+    ASSERT_NE(nullptr, outputDesc);
+    EXPECT_EQ(preferredDevices, outputDesc->devices().toTypeAddrVector());
+
+    // Stop output while still routed to SCO
+    ASSERT_EQ(NO_ERROR, mManager->stopOutput(portId));
+    EXPECT_FALSE(outputDesc->isActive());
+
+    // 1. Clear preferred role: verify idle output immediately re-routes off SCO to EARPIECE
+    // because isChangingDevice == true forces routing.
+    ASSERT_EQ(NO_ERROR,
+              mManager->clearDevicesRoleForStrategy(phoneStrategy, DEVICE_ROLE_PREFERRED));
+    EXPECT_EQ(1u, outputDesc->devices().size());
+    EXPECT_TRUE(outputDesc->devices().containsDeviceWithType(AUDIO_DEVICE_OUT_EARPIECE));
+    const audio_patch_handle_t earpiecePatchHandle = outputDesc->getPatchHandle();
+
+    const size_t patchUpdateCountBefore = mClient->getAudioPortListUpdateCount();
+
+    // 2. Mode change to NORMAL: verify no redundant re-patching occurs (force == false)
+    mManager->setPhoneState(AUDIO_MODE_NORMAL);
+    EXPECT_EQ(patchUpdateCountBefore, mClient->getAudioPortListUpdateCount());
+    EXPECT_EQ(earpiecePatchHandle, outputDesc->getPatchHandle());
+    EXPECT_EQ(1u, outputDesc->devices().size());
+    EXPECT_TRUE(outputDesc->devices().containsDeviceWithType(AUDIO_DEVICE_OUT_EARPIECE));
+
+    mManager->releaseOutput(portId);
+}
+
+TEST_F_WITH_FLAGS(
+        AudioPolicyManagerPhoneTest,
+        AshaRingerVibrateRouting,
+        REQUIRES_FLAGS_ENABLED(
+                ACONFIG_FLAG(com::android::media::audio, asha_ringer_vibrate_fix))
+) {
+    ASSERT_EQ(NO_ERROR, mManager->setDeviceConnectionState(
+            AUDIO_DEVICE_OUT_HEARING_AID, AUDIO_POLICY_DEVICE_STATE_AVAILABLE,
+            "00:11:22:33:44:55", "Hearing Aid Device", AUDIO_FORMAT_DEFAULT));
+
+    product_strategy_t phoneStrategy = mManager->getStrategyForStream(AUDIO_STREAM_VOICE_CALL, 0);
+    AudioDeviceTypeAddrVector preferredDevices = {
+            AudioDeviceTypeAddr(AUDIO_DEVICE_OUT_HEARING_AID, "00:11:22:33:44:55")};
+    ASSERT_EQ(NO_ERROR, mManager->setDevicesRoleForStrategy(
+            phoneStrategy, DEVICE_ROLE_PREFERRED, preferredDevices));
+
+    mManager->setForceUse(AUDIO_POLICY_FORCE_FOR_VIBRATE_RINGING, AUDIO_POLICY_FORCE_BT_ASHA);
+
+    audio_attributes_t attr = AUDIO_ATTRIBUTES_INITIALIZER;
+    attr.usage = AUDIO_USAGE_NOTIFICATION_TELEPHONY_RINGTONE;
+    audio_io_handle_t output = AUDIO_IO_HANDLE_NONE;
+    audio_port_handle_t portId = AUDIO_PORT_HANDLE_NONE;
+    DeviceIdVector selectedDeviceIds;
+
+    ASSERT_NO_FATAL_FAILURE(getOutputForAttr(&selectedDeviceIds,
+                                             AUDIO_FORMAT_PCM_16_BIT,
+                                             AUDIO_CHANNEL_OUT_STEREO,
+                                             k48000SamplingRate,
+                                             AUDIO_OUTPUT_FLAG_NONE,
+                                             &output,
+                                             &portId,
+                                             attr,
+                                             AUDIO_SESSION_NONE));
+
+    ASSERT_EQ(selectedDeviceIds.size(), 1u);
+    auto selectedDevice =
+            mManager->getAvailableOutputDevices().getDeviceFromId(selectedDeviceIds[0]);
+    ASSERT_NE(nullptr, selectedDevice);
+    EXPECT_EQ(AUDIO_DEVICE_OUT_HEARING_AID, selectedDevice->type());
+}
+
+TEST_F(AudioPolicyManagerPhoneTest, BleRingerVibrateRouting) {
+    ASSERT_EQ(NO_ERROR, mManager->setDeviceConnectionState(
+            AUDIO_DEVICE_OUT_BLE_HEADSET, AUDIO_POLICY_DEVICE_STATE_AVAILABLE,
+            "00:11:22:33:44:55", "BLE Headset Device", AUDIO_FORMAT_LC3));
+
+    product_strategy_t phoneStrategy = mManager->getStrategyForStream(AUDIO_STREAM_VOICE_CALL, 0);
+    AudioDeviceTypeAddrVector preferredDevices = {
+            AudioDeviceTypeAddr(AUDIO_DEVICE_OUT_BLE_HEADSET, "00:11:22:33:44:55")};
+    ASSERT_EQ(NO_ERROR, mManager->setDevicesRoleForStrategy(
+            phoneStrategy, DEVICE_ROLE_PREFERRED, preferredDevices));
+
+    mManager->setForceUse(AUDIO_POLICY_FORCE_FOR_VIBRATE_RINGING, AUDIO_POLICY_FORCE_BT_BLE);
+
+    audio_attributes_t attr = AUDIO_ATTRIBUTES_INITIALIZER;
+    attr.usage = AUDIO_USAGE_NOTIFICATION_TELEPHONY_RINGTONE;
+    audio_io_handle_t output = AUDIO_IO_HANDLE_NONE;
+    audio_port_handle_t portId = AUDIO_PORT_HANDLE_NONE;
+    DeviceIdVector selectedDeviceIds;
+
+    ASSERT_NO_FATAL_FAILURE(getOutputForAttr(&selectedDeviceIds,
+                                             AUDIO_FORMAT_PCM_16_BIT,
+                                             AUDIO_CHANNEL_OUT_STEREO,
+                                             k48000SamplingRate,
+                                             AUDIO_OUTPUT_FLAG_NONE,
+                                             &output,
+                                             &portId,
+                                             attr,
+                                             AUDIO_SESSION_NONE));
+
+    ASSERT_EQ(selectedDeviceIds.size(), 1u);
+    auto selectedDevice =
+            mManager->getAvailableOutputDevices().getDeviceFromId(selectedDeviceIds[0]);
+    ASSERT_NE(nullptr, selectedDevice);
+    EXPECT_EQ(AUDIO_DEVICE_OUT_BLE_HEADSET, selectedDevice->type());
+}
+
+TEST_F(AudioPolicyManagerPhoneTest, ScoRingerVibrateRouting) {
+    ASSERT_EQ(NO_ERROR, mManager->setDeviceConnectionState(
+            AUDIO_DEVICE_OUT_BLUETOOTH_SCO, AUDIO_POLICY_DEVICE_STATE_AVAILABLE,
+            "00:11:22:33:44:55", "SCO Device", AUDIO_FORMAT_DEFAULT));
+
+    product_strategy_t phoneStrategy = mManager->getStrategyForStream(AUDIO_STREAM_VOICE_CALL, 0);
+    AudioDeviceTypeAddrVector preferredDevices = {
+            AudioDeviceTypeAddr(AUDIO_DEVICE_OUT_BLUETOOTH_SCO, "00:11:22:33:44:55")};
+    ASSERT_EQ(NO_ERROR, mManager->setDevicesRoleForStrategy(
+            phoneStrategy, DEVICE_ROLE_PREFERRED, preferredDevices));
+
+    mManager->setForceUse(AUDIO_POLICY_FORCE_FOR_VIBRATE_RINGING, AUDIO_POLICY_FORCE_BT_SCO);
+
+    audio_attributes_t attr = AUDIO_ATTRIBUTES_INITIALIZER;
+    attr.usage = AUDIO_USAGE_NOTIFICATION_TELEPHONY_RINGTONE;
+    audio_io_handle_t output = AUDIO_IO_HANDLE_NONE;
+    audio_port_handle_t portId = AUDIO_PORT_HANDLE_NONE;
+    DeviceIdVector selectedDeviceIds;
+
+    ASSERT_NO_FATAL_FAILURE(getOutputForAttr(&selectedDeviceIds,
+                                             AUDIO_FORMAT_PCM_16_BIT,
+                                             AUDIO_CHANNEL_OUT_STEREO,
+                                             k48000SamplingRate,
+                                             AUDIO_OUTPUT_FLAG_NONE,
+                                             &output,
+                                             &portId,
+                                             attr,
+                                             AUDIO_SESSION_NONE));
+
+    ASSERT_EQ(selectedDeviceIds.size(), 1u);
+    auto selectedDevice =
+            mManager->getAvailableOutputDevices().getDeviceFromId(selectedDeviceIds[0]);
+    ASSERT_NE(nullptr, selectedDevice);
+    EXPECT_EQ(AUDIO_DEVICE_OUT_BLUETOOTH_SCO, selectedDevice->type());
+}
+
+TEST_F_WITH_FLAGS(
+        AudioPolicyManagerPhoneTest,
+        AshaRingerNormalRouting,
+        REQUIRES_FLAGS_ENABLED(
+                ACONFIG_FLAG(com::android::media::audio, asha_ringer_vibrate_fix))
+) {
+    ASSERT_EQ(NO_ERROR, mManager->setDeviceConnectionState(
+            AUDIO_DEVICE_OUT_HEARING_AID, AUDIO_POLICY_DEVICE_STATE_AVAILABLE,
+            "00:11:22:33:44:55", "Hearing Aid Device", AUDIO_FORMAT_DEFAULT));
+
+    product_strategy_t phoneStrategy = mManager->getStrategyForStream(AUDIO_STREAM_VOICE_CALL, 0);
+    AudioDeviceTypeAddrVector preferredDevices = {
+            AudioDeviceTypeAddr(AUDIO_DEVICE_OUT_HEARING_AID, "00:11:22:33:44:55")};
+    ASSERT_EQ(NO_ERROR, mManager->setDevicesRoleForStrategy(
+            phoneStrategy, DEVICE_ROLE_PREFERRED, preferredDevices));
+
+    mManager->setForceUse(AUDIO_POLICY_FORCE_FOR_VIBRATE_RINGING, AUDIO_POLICY_FORCE_NONE);
+
+    audio_attributes_t attr = AUDIO_ATTRIBUTES_INITIALIZER;
+    attr.usage = AUDIO_USAGE_NOTIFICATION_TELEPHONY_RINGTONE;
+    audio_io_handle_t output = AUDIO_IO_HANDLE_NONE;
+    audio_port_handle_t portId = AUDIO_PORT_HANDLE_NONE;
+    DeviceIdVector selectedDeviceIds;
+
+    ASSERT_NO_FATAL_FAILURE(getOutputForAttr(&selectedDeviceIds,
+                                             AUDIO_FORMAT_PCM_16_BIT,
+                                             AUDIO_CHANNEL_OUT_STEREO,
+                                             k48000SamplingRate,
+                                             AUDIO_OUTPUT_FLAG_NONE,
+                                             &output,
+                                             &portId,
+                                             attr,
+                                             AUDIO_SESSION_NONE));
+
+    EXPECT_EQ(selectedDeviceIds.size(), 2u);
+    auto availableDevices = mManager->getAvailableOutputDevices();
+    bool hasSpeaker = false;
+    bool hasHearingAid = false;
+    for (auto deviceId : selectedDeviceIds) {
+        auto device = availableDevices.getDeviceFromId(deviceId);
+        if (device != nullptr) {
+            if (device->type() == AUDIO_DEVICE_OUT_SPEAKER
+                    || device->type() == AUDIO_DEVICE_OUT_SPEAKER_SAFE) {
+                hasSpeaker = true;
+            } else if (device->type() == AUDIO_DEVICE_OUT_HEARING_AID) {
+                hasHearingAid = true;
+            }
+        }
+    }
+    EXPECT_TRUE(hasSpeaker);
+    EXPECT_TRUE(hasHearingAid);
+}
+
 class AudioPolicyManagerTestClientPatchFails : public AudioPolicyManagerTestClient {
 public:
     status_t createAudioPatch(const struct audio_patch *patch,
@@ -6081,61 +6683,19 @@ TEST_F_WITH_FLAGS(
 }
 
 class AudioPolicyManagerPortRoutingTest : public AudioPolicyManagerTestWithConfigurationFile {
-};
-
-TEST_F_WITH_FLAGS(
-        AudioPolicyManagerPortRoutingTest,
-        RoutableReducesToSupportedWhenFlagDisabled,
-        REQUIRES_FLAGS_DISABLED(
-                ACONFIG_FLAG(com::android::media::audio, check_route_in_get_audio_mix_port),
-                ACONFIG_FLAG(com::android::media::audioserver, enable_strict_port_routing_checks))
-) {
-    mManager->setPhoneState(AUDIO_MODE_IN_COMMUNICATION);
-
-
-    const audio_devices_t kBtOutScoType = AUDIO_DEVICE_OUT_BLUETOOTH_SCO;
-    const char btAddress[] = "11:22:33:44:55:66";
-
-    sp<DeviceDescriptor> devDesc =
-          new DeviceDescriptor(AudioDeviceTypeAddr(kBtOutScoType, btAddress));
-
-    EXPECT_EQ(NO_ERROR, mManager->setDeviceConnectionState(
-            kBtOutScoType, AUDIO_POLICY_DEVICE_STATE_AVAILABLE,
-            btAddress, "", AUDIO_FORMAT_DEFAULT));
-
-    bool atLeastOneProfileContainsDevice = false;
-
-    for (const auto& hwModule : mManager->getHwModules()) {
-        for (size_t i = 0; i < hwModule->getOutputProfiles().size(); ++i) {
-            sp<IOProfile> outProfile = hwModule->getOutputProfiles()[i];
-
-            const auto& supportedDevices = outProfile->getSupportedDevices();
-            const auto& routableDevices = outProfile->getRoutableDevices();
-            EXPECT_EQ(supportedDevices, routableDevices);
-
-            if (supportedDevices.contains(devDesc)) {
-                atLeastOneProfileContainsDevice = true;
-                EXPECT_TRUE(outProfile->supportsDevice(devDesc));
-                EXPECT_TRUE(outProfile->routesToDevice(devDesc));
-            }
-        }
+protected:
+    void SetUpManagerConfig() override {
+        ASSERT_NO_FATAL_FAILURE(AudioPolicyManagerTestWithConfigurationFile::SetUpManagerConfig());
+        mConfig->getHwModules().getModuleFromName(
+                AUDIO_HARDWARE_MODULE_ID_USB)->setHalVersion(3, 0);
     }
-
-    EXPECT_TRUE(atLeastOneProfileContainsDevice);
-
-    EXPECT_EQ(NO_ERROR, mManager->setDeviceConnectionState(
-            AUDIO_DEVICE_OUT_BLUETOOTH_SCO, AUDIO_POLICY_DEVICE_STATE_UNAVAILABLE,
-            btAddress, "", AUDIO_FORMAT_DEFAULT));
-
-    mManager->setPhoneState(AUDIO_MODE_NORMAL);
-}
+};
 
 TEST_F_WITH_FLAGS(
         AudioPolicyManagerPortRoutingTest,
         PortRoutingOverUsbIsRespected,
         REQUIRES_FLAGS_ENABLED(
-                ACONFIG_FLAG(com::android::media::audio, check_route_in_get_audio_mix_port),
-                ACONFIG_FLAG(com::android::media::audioserver, enable_strict_port_routing_checks))
+                ACONFIG_FLAG(com::android::media::audio, check_route_in_get_audio_mix_port))
 ) {
     // These values must match the number of input and output mix ports defined
     // for the "usb" module in the test_audio_policy_configuration.xml file:
@@ -6289,15 +6849,11 @@ TEST_F_WITH_FLAGS(
 }
 
 class AudioPolicyManagerTestHwAudioSource : public AudioPolicyManagerTestVolumeGroupID {
-
 protected:
-
     void SetUp() override;
     void TearDown() override;
-
     void init();
     audio_port_handle_t startSource(sp<DeviceDescriptor> sourceDevice);
-
     sp<DeviceDescriptor> mMicDevice = nullptr;
     sp<DeviceDescriptor> mMicDeviceWithGain = nullptr;
     audio_attributes_t mMediaAttr;
@@ -6317,7 +6873,6 @@ void AudioPolicyManagerTestHwAudioSource::TearDown() {
 
 void AudioPolicyManagerTestHwAudioSource::init() {
     auto devices = mManager->getAvailableInputDevices();
-
     for (auto device : devices) {
         if (device->type() == AUDIO_DEVICE_IN_BUILTIN_MIC) {
             if (device->address().compare("mic_with_gain") == 0) {
@@ -6325,57 +6880,42 @@ void AudioPolicyManagerTestHwAudioSource::init() {
             } else {
                 mMicDevice = device;
             }
-
             if (mMicDevice != nullptr && mMicDeviceWithGain != nullptr) {
                 break;
             }
         }
     }
-
     ALOGI("%s: mMicDevice %s mMicDeviceWithGain %s",
           __func__, mMicDevice == nullptr ? "none" : mMicDevice->toString().c_str(),
           mMicDeviceWithGain == nullptr ? "none" : mMicDeviceWithGain->toString().c_str());
-
     EXPECT_NE(nullptr, mMicDevice);
     EXPECT_NE(nullptr, mMicDeviceWithGain);
-
-
     mMediaAttr = AUDIO_ATTRIBUTES_INITIALIZER;
     mMediaAttr.usage = AUDIO_USAGE_MEDIA;
     mMediaAttr.source = AUDIO_SOURCE_INVALID;
-
     status_t status = mManager->getVolumeGroupFromAudioAttributes(
             mMediaAttr, mMediaVg, true /*fallbackOnDefault*/);
-
     EXPECT_EQ(status, NO_ERROR);
 }
 
 audio_port_handle_t AudioPolicyManagerTestHwAudioSource::startSource(
         sp<DeviceDescriptor> sourceDevice) {
-
     struct audio_port_config micConfig;
     sourceDevice->toAudioPortConfig(&micConfig);
     audio_port_handle_t sourceId;
-
     status_t status = mManager->startAudioSource(&micConfig,
                                               &mMediaAttr,
                                               &sourceId,
                                               1234 /*uid*/);
-
     EXPECT_EQ(status, OK);
     EXPECT_NE(sourceId, AUDIO_PORT_HANDLE_NONE);
     return sourceId;
 }
 
 TEST_F(AudioPolicyManagerTestHwAudioSource, StartSource) {
-
-
     audio_port_handle_t sourceId = startSource(mMicDevice);
-
     const struct audio_patch *lastPatch = mClient->getLastAddedPatch();
-
     ASSERT_EQ(mMicDevice->getId(), lastPatch->sources[0].id);
-
     mManager->stopAudioSource(sourceId);
 }
 
@@ -6384,33 +6924,22 @@ TEST_F(AudioPolicyManagerTestHwAudioSource, SoftwareVolume) {
     int maxIndex;
     status_t status = mManager->getMaxVolumeIndexForGroup(mMediaVg, maxIndex);
     EXPECT_EQ(status, NO_ERROR);
-
     int minIndex;
     status = mManager->getMinVolumeIndexForGroup(mMediaVg, minIndex);
     EXPECT_EQ(status, NO_ERROR);
-
     EXPECT_GT(maxIndex, minIndex);
-
     audio_port_handle_t sourceId = startSource(mMicDevice);
-
     const struct audio_patch *lastPatch = mClient->getLastAddedPatch();
-
     audio_devices_t mediaDeviceType = lastPatch->sinks[0].ext.device.type;
-
     status = mManager->setVolumeIndexForGroup(mMediaVg, uid, minIndex, false /*muted*/,
                                               mediaDeviceType);
     EXPECT_EQ(status, NO_ERROR);
-
     mClient->resetPortVolumes();
-
     status = mManager->setVolumeIndexForGroup(mMediaVg, uid, maxIndex, false /*muted*/,
                                               mediaDeviceType);
     EXPECT_EQ(status, NO_ERROR);
-
     float volume = mClient->getPortVolume(mMicDevice->getId());
-
     ASSERT_NE(-1., volume);
-
     mManager->stopAudioSource(sourceId);
 }
 
@@ -6419,36 +6948,202 @@ TEST_F(AudioPolicyManagerTestHwAudioSource, HardwareVolume) {
     int maxIndex;
     status_t status = mManager->getMaxVolumeIndexForGroup(mMediaVg, maxIndex);
     EXPECT_EQ(status, NO_ERROR);
-
     int minIndex;
     status = mManager->getMinVolumeIndexForGroup(mMediaVg, minIndex);
     EXPECT_EQ(status, NO_ERROR);
-
     EXPECT_GT(maxIndex, minIndex);
-
     audio_port_handle_t sourceId = startSource(mMicDeviceWithGain);
-
     const struct audio_patch *lastPatch = mClient->getLastAddedPatch();
-
     audio_devices_t mediaDeviceType = lastPatch->sinks[0].ext.device.type;
-
     status = mManager->setVolumeIndexForGroup(mMediaVg, uid, minIndex, false /*muted*/,
                                               mediaDeviceType);
     EXPECT_EQ(status, NO_ERROR);
-
     mClient->resetPortConfigurations();
-
     status = mManager->setVolumeIndexForGroup(mMediaVg, uid, maxIndex, false /*muted*/,
                                               mediaDeviceType);
     EXPECT_EQ(status, NO_ERROR);
-
     struct audio_port_config *config = mClient->getPortConfiguration(mMicDeviceWithGain->getId());
-
     ASSERT_NE(nullptr, config);
-
     ASSERT_NE(0, (config->config_mask & AUDIO_PORT_CONFIG_GAIN));
-
     mManager->stopAudioSource(sourceId);
+}
+
+TEST_F(AudioPolicyManagerTestWithConfigurationFile, StopSourceWithSharedPreferredDevice) {
+    // Connect a USB headset so that we have an alternative higher-priority output mix
+    const std::string address = "card=1;device=0";
+    mClient->addSupportedFormat(AUDIO_FORMAT_PCM_16_BIT);
+    mClient->addSupportedChannelMask(AUDIO_CHANNEL_OUT_STEREO);
+    mClient->addSupportedSamplingRate(k48000SamplingRate);
+    ASSERT_EQ(NO_ERROR,
+              mManager->setDeviceConnectionState(AUDIO_DEVICE_OUT_USB_HEADSET,
+                                                 AUDIO_POLICY_DEVICE_STATE_AVAILABLE,
+                                                 address.c_str(), "", AUDIO_FORMAT_DEFAULT));
+
+    auto devices = mManager->getAvailableOutputDevices();
+    audio_port_handle_t usbHeadsetPortId = AUDIO_PORT_HANDLE_NONE;
+    audio_port_handle_t speakerPortId = AUDIO_PORT_HANDLE_NONE;
+    for (auto device : devices) {
+        if (device->type() == AUDIO_DEVICE_OUT_USB_HEADSET) {
+            usbHeadsetPortId = device->getId();
+        } else if (device->type() == AUDIO_DEVICE_OUT_SPEAKER) {
+            speakerPortId = device->getId();
+        }
+    }
+    ASSERT_NE(AUDIO_PORT_HANDLE_NONE, usbHeadsetPortId);
+    ASSERT_NE(AUDIO_PORT_HANDLE_NONE, speakerPortId);
+
+    const uid_t uid = 1234;
+    audio_attributes_t mediaAttr = AUDIO_ATTRIBUTES_INITIALIZER;
+    mediaAttr.usage = AUDIO_USAGE_MEDIA;
+    mediaAttr.content_type = AUDIO_CONTENT_TYPE_MUSIC;
+
+    // Start Client 1 with preferred device Speaker (lower priority) on primary output mix
+    audio_io_handle_t output1 = AUDIO_IO_HANDLE_NONE;
+    audio_port_handle_t portId1 = AUDIO_PORT_HANDLE_NONE;
+    DeviceIdVector selectedDeviceIds1 = {speakerPortId};
+    ASSERT_NO_FATAL_FAILURE(getOutputForAttr(&selectedDeviceIds1, AUDIO_FORMAT_PCM_16_BIT,
+                                             AUDIO_CHANNEL_OUT_STEREO, k48000SamplingRate,
+                                             AUDIO_OUTPUT_FLAG_NONE, &output1, &portId1,
+                                             mediaAttr, AUDIO_SESSION_NONE, uid));
+    float volume;
+    bool muted;
+    ASSERT_EQ(NO_ERROR, mManager->startOutput(portId1, &volume, &muted));
+
+    // Start Client 2 with preferred device Speaker (lower priority) on the same output mix
+    audio_io_handle_t output2 = AUDIO_IO_HANDLE_NONE;
+    audio_port_handle_t portId2 = AUDIO_PORT_HANDLE_NONE;
+    DeviceIdVector selectedDeviceIds2 = {speakerPortId};
+    ASSERT_NO_FATAL_FAILURE(getOutputForAttr(&selectedDeviceIds2, AUDIO_FORMAT_PCM_16_BIT,
+                                             AUDIO_CHANNEL_OUT_STEREO, k48000SamplingRate,
+                                             AUDIO_OUTPUT_FLAG_NONE, &output2, &portId2,
+                                             mediaAttr, AUDIO_SESSION_NONE, uid));
+    ASSERT_EQ(output1, output2);
+    ASSERT_EQ(NO_ERROR, mManager->startOutput(portId2, &volume, &muted));
+
+    // Start Client 3 with NO preferred device. Since Client 1 and Client 2 are active with
+    // preferred device Speaker, and all are the same UID, the engine routes Strategy 0 to Speaker.
+    // Thus Client 3 ends up on Speaker (primary output).
+    audio_io_handle_t output3 = AUDIO_IO_HANDLE_NONE;
+    audio_port_handle_t portId3 = AUDIO_PORT_HANDLE_NONE;
+    DeviceIdVector selectedDeviceIds3 = {};
+    ASSERT_NO_FATAL_FAILURE(getOutputForAttr(&selectedDeviceIds3, AUDIO_FORMAT_PCM_16_BIT,
+                                             AUDIO_CHANNEL_OUT_STEREO, k48000SamplingRate,
+                                             AUDIO_OUTPUT_FLAG_NONE, &output3, &portId3,
+                                             mediaAttr, AUDIO_SESSION_NONE, uid));
+    ASSERT_EQ(output1, output3);
+    ASSERT_EQ(NO_ERROR, mManager->startOutput(portId3, &volume, &muted));
+
+    // Reset the invalidate tracks counter
+    mClient->resetInvalidateTracksCounter();
+
+    // Stop Client 1 (preferred device Speaker, but Client 2 is still active with preferred
+    // device Speaker)
+    ASSERT_EQ(NO_ERROR, mManager->stopOutput(portId1));
+
+    // Verify that track invalidation WAS completely SKIPPED.
+    EXPECT_EQ(0, mClient->getInvalidateTracksCounter());
+
+    // Stop Client 2 (the last active client with preferred device Speaker)
+    ASSERT_EQ(NO_ERROR, mManager->stopOutput(portId2));
+
+    // Verify that strategy routing re-evaluated and moved Client 3's stream to USB Headset.
+    // Since USB Headset is a different output descriptor (usb_headset output 1),
+    // Client 3's stream MUST be invalidated.
+    EXPECT_GT(mClient->getInvalidateTracksCounter(), 0);
+
+    // Disconnect the USB headset to clean up
+    ASSERT_EQ(NO_ERROR,
+              mManager->setDeviceConnectionState(AUDIO_DEVICE_OUT_USB_HEADSET,
+                                                 AUDIO_POLICY_DEVICE_STATE_UNAVAILABLE,
+                                                 address.c_str(), "", AUDIO_FORMAT_DEFAULT));
+}
+
+TEST_F(AudioPolicyManagerTest, AudioRoutingCacheSharedMemory) {
+    if (!com::android::media::audio::audio_service_routing_cache_shared_memory()) {
+        GTEST_SKIP() << "Routing cache feature disabled";
+    }
+
+    int fd = mRoutingCacheFd.get();
+    ASSERT_GE(fd, 0) << "Valid file descriptor expected for routing cache";
+
+    constexpr size_t size = sizeof(AudioRoutingStateQueue) * 2;
+    void *mappedAddr = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+    ASSERT_NE(mappedAddr, MAP_FAILED) << "mmap should succeed";
+
+    auto *queue = static_cast<AudioRoutingStateQueue*>(mappedAddr);
+    auto *queueForVolume = queue + 1;
+
+    uint32_t activeIdx = queue->activeIndex.load();
+    uint32_t activeIdxVol = queueForVolume->activeIndex.load();
+
+    auto* cache = &queue->data[activeIdx];
+    auto* cacheForVolume = &queueForVolume->data[activeIdxVol];
+
+    EXPECT_EQ(queue->magic, AudioRoutingStateQueue::kMagic);
+    EXPECT_EQ(queue->version, AudioRoutingStateQueue::kVersion);
+    EXPECT_GT(cache->numCachedAttributes, 0u);
+    EXPECT_LE(cache->numCachedAttributes, kMaxCachedAttributes);
+
+    EXPECT_EQ(queueForVolume->magic, AudioRoutingStateQueue::kMagic);
+    EXPECT_EQ(queueForVolume->version, AudioRoutingStateQueue::kVersion);
+    EXPECT_GT(cacheForVolume->numCachedAttributes, 0u);
+    EXPECT_LE(cacheForVolume->numCachedAttributes, kMaxCachedAttributes);
+
+    bool foundValidAttr = false;
+    for (uint32_t i = 0; i < cache->numCachedAttributes; i++) {
+        const AudioAttributeCache& aac = cache->attributes[i];
+        if (aac.attr.usage != 0 || aac.attr.content_type != 0 || aac.attr.flags != 0) {
+            foundValidAttr = true;
+        }
+        EXPECT_LE(aac.numDevices, kMaxDevicesPerAttribute);
+    }
+    EXPECT_TRUE(foundValidAttr);
+
+    munmap(mappedAddr, size);
+}
+
+TEST_F(AudioPolicyManagerTest, AudioRoutingCacheReadWrite) {
+    if (!com::android::media::audio::audio_service_routing_cache_shared_memory()) {
+        GTEST_SKIP() << "Routing cache feature disabled";
+    }
+
+    int fd = mRoutingCacheFd.get();
+    ASSERT_GE(fd, 0) << "Valid file descriptor expected for routing cache";
+
+    constexpr size_t size = sizeof(AudioRoutingStateQueue) * 2;
+    void *mappedAddr = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+    ASSERT_NE(mappedAddr, MAP_FAILED) << "mmap should succeed";
+
+    auto *queue = static_cast<AudioRoutingStateQueue*>(mappedAddr);
+    auto *queueForVolume = queue + 1;
+
+    // Initial read
+    uint32_t activeIdx = queue->activeIndex.load();
+    uint64_t initialSeq = queue->data[activeIdx].sequenceLock.read_begin();
+    EXPECT_EQ(initialSeq % 2, 0u); // Sequence number should be even at rest
+
+    // Force an update to trigger a write sequence
+    mManager->updateRoutingCache();
+
+    // Validate active index and sequence lock advanced
+    uint32_t newActiveIdx = queue->activeIndex.load();
+    EXPECT_NE(newActiveIdx, activeIdx);
+
+    uint64_t updatedSeq = queue->data[newActiveIdx].sequenceLock.read_begin();
+    EXPECT_EQ(updatedSeq % 2, 0u); // Sequence number should be even after write
+
+    // Use the helper read method
+    auto localEntries = queue->read();
+    ASSERT_TRUE(localEntries.has_value());
+    EXPECT_EQ(localEntries->size(), queue->data[newActiveIdx].numCachedAttributes);
+
+    auto localEntriesForVolume = queueForVolume->read();
+    ASSERT_TRUE(localEntriesForVolume.has_value());
+    uint32_t newActiveIdxVol = queueForVolume->activeIndex.load();
+    EXPECT_EQ(localEntriesForVolume->size(),
+              queueForVolume->data[newActiveIdxVol].numCachedAttributes);
+
+    munmap(mappedAddr, size);
 }
 
 int main(int argc, char** argv) {

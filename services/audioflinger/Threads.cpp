@@ -41,8 +41,6 @@
 #include <audio_utils/Statistics.h>
 #include <cpustats/ThreadCpuUsage.h>
 #endif
-#include <audio_utils/audio_channel_mask_utils.h>
-#include <audio_utils/audio_pcm_format_utils.h>
 #include <audio_utils/channels.h>
 #include <audio_utils/clock.h>
 #include <audio_utils/format.h>
@@ -203,9 +201,7 @@ static const uint32_t kNormalPriorityCapturePeriodMs =
         property_get_int32("persist.audio.normal_priority_capture_period_ms", 12);
 
 // Offloaded output thread standby delay: allows track transition without going to standby
-// QTI_BEGIN: 2018-07-24: Audio: AudioFlinger: Increase offload standby delay
-static const nsecs_t kOffloadStandbyDelayNs = seconds(3);
-// QTI_END: 2018-07-24: Audio: AudioFlinger: Increase offload standby delay
+static const nsecs_t kOffloadStandbyDelayNs = seconds(1);
 
 // Direct output thread minimum sleep time in idle or active(underrun) state
 static const nsecs_t kDirectMinSleepTimeUs = 10000;
@@ -215,11 +211,6 @@ static const nsecs_t kDirectMinSleepTimeUs = 10000;
 // timestamp update and will falsely detect underrun.
 static constexpr nsecs_t kMinimumTimeBetweenTimestampChecksNs = 150 /* ms */ * 1'000'000;
 
-// QTI_BEGIN: 2020-04-03: Audio: Effects: Check DIRECT output while offloading effect
-static const effect_uuid_t IID_VISUALIZER = {0x1d0a1a53, 0x7d5d, 0x48f2, 0x8e71, {0x27,
-                                             0xfb, 0xd1, 0x0d, 0x84, 0x2c}};
-
-// QTI_END: 2020-04-03: Audio: Effects: Check DIRECT output while offloading effect
 // The universal constant for ubiquitous 20ms value. The value of 20ms seems to provide a good
 // balance between power consumption and latency, and allows threads to be scheduled reliably
 // by the CFS scheduler.
@@ -309,23 +300,66 @@ static bool isWatch() {
 // Set kEnableExtendedChannels to true to enable greater than stereo output
 // for the MixerThread and device sink.  Number of channels allowed is
 // FCC_2 <= channels <= FCC_LIMIT.
-using audio_utils::kEnableExtendedChannels;
+constexpr bool kEnableExtendedChannels = true;
 
 // Returns true if channel mask is permitted for the PCM sink in the MixerThread
 /* static */
 bool IAfThreadBase::isValidPcmSinkChannelMask(audio_channel_mask_t channelMask) {
-    const uint32_t maxChannelCount = kEnableExtendedChannels ? FCC_LIMIT : FCC_2;
-    return audio_utils::isMixerCompatibleChannelMask(
-            channelMask, FCC_2, maxChannelCount, kEnableExtendedChannels);
+    switch (audio_channel_mask_get_representation(channelMask)) {
+    case AUDIO_CHANNEL_REPRESENTATION_POSITION: {
+        // Haptic channel mask is only applicable for channel position mask.
+        const uint32_t channelCount = audio_channel_count_from_out_mask(
+                static_cast<audio_channel_mask_t>(channelMask & ~AUDIO_CHANNEL_HAPTIC_ALL));
+        const uint32_t maxChannelCount = kEnableExtendedChannels
+                ? FCC_LIMIT : FCC_2;
+        if (channelCount < FCC_2 // mono is not supported at this time
+                || channelCount > maxChannelCount) {
+            return false;
+        }
+        // check that channelMask is the "canonical" one we expect for the channelCount.
+        return audio_channel_position_mask_is_out_canonical(channelMask);
+        }
+    case AUDIO_CHANNEL_REPRESENTATION_INDEX:
+        if (kEnableExtendedChannels) {
+            const uint32_t channelCount = audio_channel_count_from_out_mask(channelMask);
+            if (channelCount >= FCC_2 // mono is not supported at this time
+                    && channelCount <= FCC_LIMIT) {
+                return true;
+            }
+        }
+        return false;
+    case AUDIO_CHANNEL_REPRESENTATION_ACN:
+        if (com::android::media::audioserver::ambisonics_updownmix()) {
+            if (audio_acn_channel_mask_is_supported(channelMask)) {
+                const uint32_t channelCount = audio_channel_count_from_out_mask(channelMask);
+                if (channelCount >= FCC_1 && channelCount <= FCC_LIMIT) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    default:
+        return false;
+    }
 }
 
 // Set kEnableExtendedPrecision to true to use extended precision in MixerThread
-using audio_utils::kEnableExtendedPrecision;
+constexpr bool kEnableExtendedPrecision = true;
 
 // Returns true if format is permitted for the PCM sink in the MixerThread
 /* static */
 bool IAfThreadBase::isValidPcmSinkFormat(audio_format_t format) {
-    return audio_utils::isMixerValidPcmSinkFormat(format);
+    switch (format) {
+    case AUDIO_FORMAT_PCM_16_BIT:
+        return true;
+    case AUDIO_FORMAT_PCM_FLOAT:
+    case AUDIO_FORMAT_PCM_24_BIT_PACKED:
+    case AUDIO_FORMAT_PCM_32_BIT:
+    case AUDIO_FORMAT_PCM_8_24_BIT:
+        return kEnableExtendedPrecision;
+    default:
+        return false;
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -607,6 +641,29 @@ const char* IAfThreadBase::threadTypeToString(ThreadBase::type_t type)
     default:
         return "unknown";
     }
+}
+
+/* static */
+bool IAfThreadBase::invalidateOnDirectFreeze() {
+    static const bool invalidate =
+            property_get_bool("persist.audio.direct_freeze_invalidate", false);
+    return invalidate;
+}
+
+/* static */
+bool IAfThreadBase::invalidateOnOffloadFreeze() {
+    static const bool invalidate =
+            property_get_bool("persist.audio.offload_freeze_invalidate", true);
+    return invalidate;
+}
+
+/* static */
+bool IAfThreadBase::shouldInvalidateOnFreeze(audio_output_flags_t flags) {
+    // Direct Threads set only AUDIO_OUTPUT_FLAG_DIRECT and not AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD
+    // Offload Threads set both AUDIO_OUTPUT_FLAG_DIRECT and AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD
+    return ((flags & (AUDIO_OUTPUT_FLAG_DIRECT | AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD)) ==
+                AUDIO_OUTPUT_FLAG_DIRECT && invalidateOnDirectFreeze()) ||
+           ((flags & AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD) != 0 && invalidateOnOffloadFreeze());
 }
 
 ThreadBase::ThreadBase(const sp<IAfThreadCallback>& afThreadCallback, audio_io_handle_t id,
@@ -903,6 +960,18 @@ void ThreadBase::processConfigEvents_l()
 
         case CFG_EVENT_HAL_LATENCY_MODES_CHANGED: {
             onHalLatencyModesChanged_l();
+        } break;
+
+        case CFG_EVENT_FLUSH_FROM_FRAME: {
+            FlushFromFrameConfigEventData *data =
+                    (FlushFromFrameConfigEventData *)event->mData.get();
+            if (const sp<IAfTrack> track = data->mTrack.promote()) {
+                event->mStatus = track->doFlushFromFrame(
+                        data->mAccuracy, data->mRequestedPosition,
+                        &data->mActualFlushedPosition);
+            } else {
+                event->mStatus = INVALID_OPERATION;
+            }
         } break;
 
         default:
@@ -1494,12 +1563,12 @@ status_t ThreadBase::checkEffectCompatibility_l(
             }
         }
     } break;
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
     case DIRECT:
-        // Treat direct threads similar to offload threads,
-        // since mixing and post processing should be done by DSP here as well.
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
-        break;
+        // Reject any effect on Direct output threads for now, since the format of
+        // mSinkBuffer is not guaranteed to be compatible with effect processing (PCM 16 stereo).
+        ALOGW("%s: effect %s on DIRECT output thread %s",
+                __func__, desc->name, mThreadName);
+        return BAD_VALUE;
     case DUPLICATING:
         if (audio_is_global_session(sessionId)) {
             ALOGW("%s: global effect %s on DUPLICATING thread %s",
@@ -1762,8 +1831,18 @@ std::vector<audio_port_handle_t> ThreadBase::invalidateTracksForPid_l(pid_t pid)
     return portIds;
 }
 
+std::vector<sp<IAfTrackBase>> ThreadBase::getTracksForPid_l(pid_t pid) const {
+    std::vector<sp<IAfTrackBase>> tracks;
+    for (const auto& t : mTracks) {
+        if (t->creatorPid() == pid && t->isExternalTrack()) {
+            tracks.push_back(t);
+        }
+    }
+    return tracks;
+}
+
 void ThreadBase::onEffectEnable(const sp<IAfEffectModule>& effect) {
-    if (isOffloadOrMmap() || mType == DIRECT) {
+    if (isOffloadOrMmap()) {
         audio_utils::lock_guard _l(mutex());
         broadcast_l();
     }
@@ -1777,22 +1856,10 @@ void ThreadBase::onEffectEnable(const sp<IAfEffectModule>& effect) {
             mAfThreadCallback->onNonOffloadableGlobalEffectEnable();
         }
     }
-// QTI_BEGIN: 2020-04-03: Audio: Effects: Check DIRECT output while offloading effect
-    if ((mType== OFFLOAD) && (AudioSystem::getDeviceConnectionState(AUDIO_DEVICE_OUT_PROXY, "")
-// QTI_END: 2020-04-03: Audio: Effects: Check DIRECT output while offloading effect
-        == AUDIO_POLICY_DEVICE_STATE_AVAILABLE) && (memcmp (&effect->desc().uuid,
-// QTI_BEGIN: 2020-04-03: Audio: Effects: Check DIRECT output while offloading effect
-        &IID_VISUALIZER, sizeof (effect_uuid_t)) == 0)) {
-        PlaybackThread *t = (PlaybackThread *)this;
-// QTI_END: 2020-04-03: Audio: Effects: Check DIRECT output while offloading effect
-        t->invalidateTracks();
-// QTI_BEGIN: 2020-04-03: Audio: Effects: Check DIRECT output while offloading effect
-    }
-// QTI_END: 2020-04-03: Audio: Effects: Check DIRECT output while offloading effect
 }
 
 void ThreadBase::onEffectDisable([[maybe_unused]] const sp<IAfEffectModule>& effect) {
-    if (isOffloadOrMmap() || mType == DIRECT) {
+    if (isOffloadOrMmap()) {
         audio_utils::lock_guard _l(mutex());
         broadcast_l();
     }
@@ -1827,10 +1894,9 @@ status_t ThreadBase::addEffect_ll(const sp<IAfEffectModule>& effect)
     sp<IAfEffectChain> chain = getEffectChain_l(sessionId);
     bool chainCreated = false;
 
-    ALOGD_IF((mIsOffload || mType == DIRECT) && !effect->isOffloadable(),
+    ALOGD_IF(mIsOffload && !effect->isOffloadable(),
              "%s: on offload thread(%d): effect %s does not support offload flags %#x",
              __func__, mId, effect->desc().name, effect->desc().flags);
-
 
     if (chain == 0) {
         // create a new chain for this session
@@ -1848,7 +1914,7 @@ status_t ThreadBase::addEffect_ll(const sp<IAfEffectModule>& effect)
         return BAD_VALUE;
     }
 
-    effect->setOffloaded_l(mIsOffload || mType == DIRECT, mId);
+    effect->setOffloaded_l(mIsOffload, mId);
 
     status_t status = chain->addEffect(effect);
     if (status != NO_ERROR) {
@@ -2364,7 +2430,7 @@ PlaybackThread::PlaybackThread(const sp<IAfThreadCallback>& afThreadCallback,
         mScreenState(mAfThreadCallback->getScreenState()),
         // index 0 is reserved for normal mixer's submix
         mFastTrackAvailMask(((1 << FastMixerState::sMaxFastTracks) - 1) & ~1),
-        mHwSupportsPause(false), mHwPaused(false), mHwSupportsSuspend(false),
+        mHwSupportsPause(false), mHwPaused(false),
         mLeftVolFloat(-1.0), mRightVolFloat(-1.0),
         mDownStreamPatch{},
         mIsTimestampAdvancing(kMinimumTimeBetweenTimestampChecksNs)
@@ -2545,6 +2611,12 @@ void PlaybackThread::dumpInternals_l(int fd, const Vector<String16>& args)
     if (mPipeSink.get() != nullptr) {
         dprintf(fd, "  PipeSink frames written: %lld\n", (long long)mPipeSink->framesWritten());
     }
+    if (const auto outputSink = mOutputSink) {
+        if (const auto processor = outputSink->getMelProcessor()) {
+            dprintf(fd, "  MelProcessor: Patch PortId: %d  RS2: %0.2f\n",
+                    processor->getDeviceId(), processor->getOutputRs2UpperBound());
+        }
+    }
     if (output != nullptr) {
         dprintf(fd, "  Hal stream dump:\n");
         (void)output->stream->dump(fd, args);
@@ -2575,7 +2647,8 @@ sp<IAfTrack> PlaybackThread::createTrack_l(
         bool isSpatialized,
         bool isBitPerfect,
         audio_output_flags_t *afTrackFlags,
-        const std::string& codecProvenance)
+        const std::string& codecProvenance,
+        int32_t sampleRateScale)
 {
     size_t frameCount = *pFrameCount;
     size_t notificationFrameCount = *pNotificationFrameCount;
@@ -2905,7 +2978,7 @@ sp<IAfTrack> PlaybackThread::createTrack_l(
                           nullptr /* buffer */, (size_t)0 /* bufferSize */, sharedBuffer,
                           sessionId, creatorPid, attributionSource, trackFlags,
                           IAfTrackBase::TYPE_DEFAULT, portId, SIZE_MAX /*frameCountToBeReady*/,
-                          speed, isSpatialized, isBitPerfect, codecProvenance);
+                          speed, isSpatialized, isBitPerfect, codecProvenance, sampleRateScale);
 
         lStatus = track != 0 ? track->initCheck() : (status_t) NO_MEMORY;
         if (lStatus != NO_ERROR) {
@@ -3115,12 +3188,10 @@ status_t PlaybackThread::addTrack_l(const sp<IAfTrack>& track)
 
     onAddNewTrack_l();
 
-
     const auto amn = mAfThreadCallback->getAudioManagerNative();
     if (amn) {
         track->resetMuteEvent(*amn);
     }
-
 
     return status;
 }
@@ -3289,9 +3360,6 @@ NO_THREAD_SAFETY_ANALYSIS
 {
     // unfortunately we have no way of recovering from errors here, hence the LOG_ALWAYS_FATAL
     const audio_config_base_t audioConfig = mOutput->getAudioProperties();
-// QTI_BEGIN: 2023-06-22: Core: audioflinger: Normalize FrameCount for duplicating thread
-    bool isDup = false;
-// QTI_END: 2023-06-22: Core: audioflinger: Normalize FrameCount for duplicating thread
     mSampleRate = audioConfig.sample_rate;
     mChannelMask = audioConfig.channel_mask;
     if (!audio_is_output_channel(mChannelMask)) {
@@ -3368,16 +3436,10 @@ NO_THREAD_SAFETY_ANALYSIS
         // This may need to be updated as MixerThread/OutputTracks are added and not here.
     }
 
-// QTI_BEGIN: 2023-06-22: Core: audioflinger: Normalize FrameCount for duplicating thread
-    if (property_get_bool("vendor.audio.gaming.enabled", false /* default_value */) &&
-            mType == DUPLICATING) {
-        isDup = true;
-    }
-// QTI_END: 2023-06-22: Core: audioflinger: Normalize FrameCount for duplicating thread
     // Calculate size of normal sink buffer relative to the HAL output buffer size
     double multiplier = 1.0;
     // Note: mType == SPATIALIZER does not support FastMixer and DEEP is by definition not "fast"
-    if (((mType == MIXER || isDup) && !(mOutput->flags & AUDIO_OUTPUT_FLAG_DEEP_BUFFER)) &&
+    if ((mType == MIXER && !(mOutput->flags & AUDIO_OUTPUT_FLAG_DEEP_BUFFER)) &&
             (kUseFastMixer == FastMixer_Static || kUseFastMixer == FastMixer_Dynamic)) {
         size_t minNormalFrameCount = (kNormalPlaybackPeriodMs * mSampleRate)
                 / MILLIS_PER_SECOND;
@@ -3504,22 +3566,6 @@ NO_THREAD_SAFETY_ANALYSIS
         item.set(AMEDIAMETRICS_PROP_PREFIX_HAL AMEDIAMETRICS_PROP_LATENCYMS, (double)latencyMs);
     }
     item.record();
-
-// QTI_BEGIN: 2018-03-23: Audio: audioflinger: Throttle output if no active tracks
-    String8 key("supports_hw_suspend");
-    String8 out_s8;
-    status_t ret;
-    int value = 0;
-    ret = mOutput->stream->getParameters(key, &out_s8);
-    AudioParameter reply(out_s8);
-    if (ret == OK) {
-        mHwSupportsSuspend = (reply.getInt(key, value) == OK && value);
-    } else {
-        mHwSupportsSuspend = false;
-    }
-
-    ALOGV("mHwSupportsSuspend: %d value %d, addr %p", mHwSupportsSuspend, value, &mHwSupportsSuspend);
-// QTI_END: 2018-03-23: Audio: audioflinger: Throttle output if no active tracks
 }
 
 ThreadBase::MetadataUpdate PlaybackThread::updateMetadata_l()
@@ -3597,6 +3643,34 @@ status_t PlaybackThread::getRenderPosition(
         *dspFrames = (uint32_t)frames;
         return status;
     }
+}
+
+status_t PlaybackThread::flushFromFrame(
+        const wp<IAfTrack>& track,
+        media::audio::common::FlushFromFrameAccuracy accuracy,
+        int64_t requestedPosition, int64_t* actualFlushedPosition)
+{
+    if (track == nullptr || actualFlushedPosition == nullptr) {
+        return BAD_VALUE;
+    }
+    if (!audio_is_linear_pcm(mFormat)) {
+        return INVALID_OPERATION;
+    }
+    auto event = sp<FlushFromFrameConfigEvent>::make(
+            track, accuracy, requestedPosition);
+    status_t status;
+    {
+        audio_utils::lock_guard _l(mutex());
+        status = sendConfigEvent_l(event);
+    }
+    if (status == NO_ERROR) {
+        status = event->mStatus;
+        if (status == NO_ERROR && actualFlushedPosition != nullptr) {
+            auto *data = (FlushFromFrameConfigEventData *)event->mData.get();
+            *actualFlushedPosition = data->mActualFlushedPosition;
+        }
+    }
+    return status;
 }
 
 product_strategy_t PlaybackThread::getStrategyForSession_l(audio_session_t sessionId) const {
@@ -3761,16 +3835,14 @@ ssize_t PlaybackThread::threadLoop_write()
 void PlaybackThread::startMelComputation(
         const sp<audio_utils::MelProcessor>& processor)
 {
-    auto outputSink = static_cast<AudioStreamOutSink*>(mOutputSink.get());
-    if (outputSink != nullptr) {
+    if (const auto outputSink = mOutputSink) {
         outputSink->startMelComputation(processor);
     }
 }
 
 void PlaybackThread::stopMelComputation()
 {
-    auto outputSink = static_cast<AudioStreamOutSink*>(mOutputSink.get());
-    if (outputSink != nullptr) {
+    if (const auto outputSink = mOutputSink) {
         outputSink->stopMelComputation();
     }
 }
@@ -4286,11 +4358,6 @@ NO_THREAD_SAFETY_ANALYSIS  // manual locking of AudioFlinger
             mMixerStatus = prepareTracks_l(&tracksToRemove);
 
             mActiveTracks.updatePowerState_l(this);
-// QTI_BEGIN: 2019-04-10: Audio: audioflinger: Throttle output if no active tracks
-            if (mMixerStatus == MIXER_IDLE && !mActiveTracks.size()) {
-                onIdleMixer();
-            }
-// QTI_END: 2019-04-10: Audio: audioflinger: Throttle output if no active tracks
 
             metadataUpdate = updateMetadata_l();
 
@@ -4454,9 +4521,7 @@ NO_THREAD_SAFETY_ANALYSIS  // manual locking of AudioFlinger
             }
 
             // only process effects if we're going to write
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-            if (mSleepTimeUs == 0 && mType != OFFLOAD && mType != DIRECT) {
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
+            if (mSleepTimeUs == 0 && mType != OFFLOAD) {
                 for (size_t i = 0; i < effectChains.size(); i ++) {
                     effectChains[i]->process_l();
                     // TODO: Write haptic data directly to sink buffer when mixing.
@@ -4487,9 +4552,7 @@ NO_THREAD_SAFETY_ANALYSIS  // manual locking of AudioFlinger
         // was read from audio track: process only updates effect state
         // and thus does have to be synchronized with audio writes but may have
         // to be called while waiting for async write callback
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-        if (mType == OFFLOAD || mType == DIRECT) {
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
+        if (mType == OFFLOAD) {
             for (size_t i = 0; i < effectChains.size(); i ++) {
                 effectChains[i]->process_l();
             }
@@ -4726,7 +4789,6 @@ NO_THREAD_SAFETY_ANALYSIS  // manual locking of AudioFlinger
                 if (!mSignalPending && mConfigEvents.empty() && !exitPending()) {
                     mWaitWorkCV.wait_for(_l, std::chrono::microseconds(mSleepTimeUs));
                 }
-
                 ATRACE_END();
             }
         }
@@ -5110,12 +5172,6 @@ status_t PlaybackThread::createAudioPatch_l(const struct audio_patch *patch,
             | AUDIO_OUTPUT_FLAG_INCALL_MUSIC)) != 0 || patch->num_sinks == 0
             ? nada::kNone : nada::routeOf(patch->sinks[0].ext.device.type));
 
-// QTI_BEGIN: 2022-10-06: Audio: audioflinger: Fix device routing metadata
-    // Force meteadata update before a route change
-    mActiveTracks.setHasChanged();
-    updateMetadata_l();
-
-// QTI_END: 2022-10-06: Audio: audioflinger: Fix device routing metadata
     if (mOutput->audioHwDev->supportsAudioPatches()) {
         const sp<DeviceHalInterface>& hwDevice = mOutput->audioHwDev->hwDevice();
         status = hwDevice->createAudioPatch(patch->num_sources,
@@ -5148,6 +5204,8 @@ status_t PlaybackThread::createAudioPatch_l(const struct audio_patch *patch,
     if (configChanged) {
         sendIoConfigEvent_l(AUDIO_OUTPUT_CONFIG_CHANGED);
     }
+    // Force metadata update after a route change
+    mActiveTracks.setHasChanged();
 
     return status;
 }
@@ -5179,12 +5237,6 @@ status_t PlaybackThread::releaseAudioPatch_l(const audio_patch_handle_t handle)
 
     mOutDeviceTypeAddrs.clear();
 
-// QTI_BEGIN: 2022-10-06: Audio: audioflinger: Fix device routing metadata
-    // Force meteadata update before a route change
-    mActiveTracks.setHasChanged();
-    updateMetadata_l();
-
-// QTI_END: 2022-10-06: Audio: audioflinger: Fix device routing metadata
     if (mOutput->audioHwDev->supportsAudioPatches()) {
         const sp<DeviceHalInterface>& hwDevice = mOutput->audioHwDev->hwDevice();
         status = hwDevice->releaseAudioPatch(handle);
@@ -5199,6 +5251,9 @@ status_t PlaybackThread::releaseAudioPatch_l(const audio_patch_handle_t handle)
         ALOGD("%s: suspending output on released patch %d", __func__, handle);
         suspend();
     }
+
+    // Force meteadata update after a route change
+    mActiveTracks.setHasChanged();
 
     return status;
 }
@@ -5430,13 +5485,9 @@ MixerThread::MixerThread(const sp<IAfThreadCallback>& afThreadCallback, AudioStr
         mNormalSink = mPipeSink;
         break;
     case FastMixer_Static:
-        mNormalSink = initFastMixer ? mPipeSink : mOutputSink;
+        mNormalSink = initFastMixer ? mPipeSink : sp<NBAIO_Sink>::cast(mOutputSink);
         break;
     }
-// QTI_BEGIN: 2018-03-23: Audio: audioflinger: Throttle output if no active tracks
-
-    mIdleTimeOffsetUs = 0;
-// QTI_END: 2018-03-23: Audio: audioflinger: Throttle output if no active tracks
     // setMasterBalance needs to be called after the FastMixer
     // (if any) is set up, in order to deliver the balance settings to it.
     setMasterBalance(afThreadCallback->getMasterBalance_l());
@@ -5609,7 +5660,6 @@ bool PlaybackThread::waitingAsyncCallback()
     return waitingAsyncCallback_l();
 }
 
-// shared by MIXER and DIRECT, overridden by DUPLICATING
 void PlaybackThread::threadLoop_standby()
 {
     mLocalLog.log("threadLoop_standby");
@@ -5695,9 +5745,7 @@ void MixerThread::threadLoop_sleepTime()
                 }
             }
         } else {
-// QTI_BEGIN: 2018-03-23: Audio: audioflinger: Throttle output if no active tracks
-            mSleepTimeUs = mIdleSleepTimeUs + mIdleTimeOffsetUs;
-// QTI_END: 2018-03-23: Audio: audioflinger: Throttle output if no active tracks
+            mSleepTimeUs = mIdleSleepTimeUs;
         }
     } else if (mBytesWritten != 0 || (mMixerStatus == MIXER_TRACKS_ENABLED)) {
         // clear out mMixerBuffer or mSinkBuffer, to ensure buffers are cleared
@@ -5714,9 +5762,6 @@ void MixerThread::threadLoop_sleepTime()
         ALOGV_IF(mBytesWritten == 0 && (mMixerStatus == MIXER_TRACKS_ENABLED),
                 "anticipated start");
     }
-// QTI_BEGIN: 2018-06-03: Audio: audioflinger: do not idle thread if active tracks exist
-    mIdleTimeOffsetUs = 0;
-// QTI_END: 2018-06-03: Audio: audioflinger: do not idle thread if active tracks exist
     // TODO add standby time extension fct of effect tail
 }
 
@@ -6063,6 +6108,7 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
             }
             if (fastTrack->mHapticPlaybackEnabled != track->getHapticPlaybackEnabled()) {
                 fastTrack->mHapticPlaybackEnabled = track->getHapticPlaybackEnabled();
+                fastTrack->mGeneration++;
                 didModify = true;
             }
             continue;
@@ -6452,9 +6498,13 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
                 // Remove it from the list of active tracks.
                 // TODO: use actual buffer filling status instead of latency when available from
                 // audio HAL
-                size_t audioHALFrames = (latency_l() * mSampleRate) / 1000;
+                // For duplicating threads, data rendering and HAL latency are handled
+                // downstream by the destination playback threads.
+                size_t audioHALFrames = mType == DUPLICATING ? 0
+                                                             : (latency_l() * mSampleRate) / 1000;
                 int64_t framesWritten = mBytesWritten / mFrameSize;
-                if (mStandby || track->presentationComplete(framesWritten, audioHALFrames)) {
+                if (mStandby || track->isTerminated() ||
+                        track->presentationComplete(framesWritten, audioHALFrames)) {
                     if (track->isStopped()) {
                         track->reset();
                     }
@@ -6492,6 +6542,7 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
         FastTrack *fastTrack = &state->mFastTracks[0];
         if (fastTrack->mHapticPlaybackEnabled != noFastHapticTrack) {
             fastTrack->mHapticPlaybackEnabled = noFastHapticTrack;
+            fastTrack->mGeneration++;
             didModify = true;
         }
     }
@@ -6929,11 +6980,6 @@ DirectOutputThread::DirectOutputThread(const sp<IAfThreadCallback>& afThreadCall
         AudioStreamOut* output, audio_io_handle_t id, ThreadBase::type_t type, bool systemReady,
         const audio_offload_info_t& offloadInfo)
     :   PlaybackThread(afThreadCallback, output, id, type, systemReady)
-        , mVolumeShaperActive(false)
-        , mFramesWrittenAtStandby(0)
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-        , mFramesWrittenForSleep(0)
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
 {
     mOffloadInfo = offloadInfo;
     setMasterBalance(afThreadCallback->getMasterBalance_l());
@@ -7063,18 +7109,8 @@ void DirectOutputThread::processVolume_l(const sp<IAfTrack>& track, bool lastTra
             }
         }
     }
-// QTI_BEGIN: 2018-03-23: Audio: audioflinger: Throttle output if no active tracks
-
 }
 
-// QTI_END: 2018-03-23: Audio: audioflinger: Throttle output if no active tracks
-void PlaybackThread::onIdleMixer()
-// QTI_BEGIN: 2019-04-10: Audio: audioflinger: Throttle output if no active tracks
-{
-    ALOGV("onIdleMixer");
-}
-
-// QTI_END: 2019-04-10: Audio: audioflinger: Throttle output if no active tracks
 void DirectOutputThread::onAddNewTrack_l()
 {
     sp<IAfTrack> previousTrack = mPreviousTrack.promote();
@@ -7254,9 +7290,6 @@ PlaybackThread::mixer_state DirectOutputThread::prepareTracks_l(
                     }
                     if (track->isStopped()) {
                         track->reset();
-// QTI_BEGIN: 2018-10-22: Audio: Avoid presentationComplete loop when hardware is paused
-                        mFlushPending = true;
-// QTI_END: 2018-10-22: Audio: Avoid presentationComplete loop when hardware is paused
                     }
                     tracksToRemove->push_back(track);
                 }
@@ -7277,9 +7310,7 @@ PlaybackThread::mixer_state DirectOutputThread::prepareTracks_l(
                         // underrun; it will then automatically call start() when data is available
                         track->disable();
                         // only do hw pause when track is going to be removed due to BUFFER TIMEOUT.
-                        // unlike mixerthread, HAL can be paused for direct output, and as HAL can
-                        // be paused at the first underrun, but track may be ready for the next loop
-                        // and the playback is resumed, it will make the playback interrupted
+                        // unlike mixerthread, HAL can be paused for direct output
                         ALOGW("pause because of UNDERRUN, framesReady = %zu,"
                                 "minFrames = %u, mFormat = %#x",
                                 framesReady, minFrames, mFormat);
@@ -7288,10 +7319,8 @@ PlaybackThread::mixer_state DirectOutputThread::prepareTracks_l(
                             mHwPaused = true;
                         }
                     }
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
                 } else if (last) {
                     mixerStatus = MIXER_TRACKS_ENABLED;
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
                 }
             }
         }
@@ -7390,29 +7419,19 @@ void DirectOutputThread::threadLoop_exit()
     PlaybackThread::threadLoop_exit();
 }
 
+void DirectOutputThread::threadLoop_standby()
+{
+    PlaybackThread::threadLoop_standby();
+    mMonotonicFrameCounter.onFlush();  // reset monotonic counter
+}
+
 // must be called with thread mutex locked
 bool DirectOutputThread::shouldStandby_l()
 {
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-    bool standbyForDirectPcm = false;
-    bool standbyWhenIdle = false;
-
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
     bool trackPaused = false;
     bool trackStopped = false;
     bool trackDisabled = false;
 
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-    if (mStandby) {
-        return false; // already in standby
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
-    }
-
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-    // allowing DIRECT linear pcm track to be in standby even when active
-    standbyForDirectPcm = (mType == DIRECT) && audio_is_linear_pcm(mFormat) && !usesHwAvSync();
-
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
     // do not put the HAL in standby when paused. NuPlayer clear the offloaded AudioTrack
     // after a timeout and we will enter standby then.
     // On offload threads, do not enter standby if the main track is still underrunning.
@@ -7424,22 +7443,8 @@ bool DirectOutputThread::shouldStandby_l()
         trackStopped = mainTrack->isStopped() || mainTrack->state() == IAfTrackBase::IDLE;
         trackDisabled = (mType == OFFLOAD) && mainTrack->isDisabled();
     }
-    standbyWhenIdle = trackStopped || (!trackPaused && !mHwPaused) || trackDisabled;
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-    // store position when entering standby in idle/stopped state for DIRECT linear pcm tracks.
-    // This is required because presentation position for a DIRECT linear pcm track is not reset
-    // on standby, and must be reset on track stop.
-    if (standbyForDirectPcm && standbyWhenIdle) {
-        uint64_t position64;
-        struct timespec ts;
-        if (NO_ERROR == mOutput->getPresentationPosition(&position64, &ts)) {
-            mFramesWrittenAtStandby = position64;
-            // reset mFramesWrittenForSleep as mFramesWrittenAtStandby includes it
-            mFramesWrittenForSleep = 0;
-        }
-    }
-    return standbyForDirectPcm || standbyWhenIdle;
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
+
+    return !mStandby && !(trackPaused || (mHwPaused && !trackStopped) || trackDisabled);
 }
 
 // checkForNewParameter_l() must be called with ThreadBase::mutex() held
@@ -7529,10 +7534,6 @@ void DirectOutputThread::cacheParameters_l()
         mStandbyDelayNs = 0;
     } else if (mType == OFFLOAD) {
         mStandbyDelayNs = kOffloadStandbyDelayNs;
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-    } else if (mType == DIRECT) {
-        mStandbyDelayNs = kOffloadStandbyDelayNs;
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
     } else {
         mStandbyDelayNs = microseconds(mActiveSleepTimeUs*2);
     }
@@ -7542,15 +7543,7 @@ void DirectOutputThread::flushHw_l()
 {
     PlaybackThread::flushHw_l();
     mOutput->flush();
-    mHwPaused = false;
     mFlushPending = false;
-// QTI_BEGIN: 2019-10-21: Audio: audioflinger: reset frames written at the time of flush for direct outputs.
-    mFramesWritten = 0;
-// QTI_END: 2019-10-21: Audio: audioflinger: reset frames written at the time of flush for direct outputs.
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-    mFramesWrittenAtStandby = 0;
-    mFramesWrittenForSleep = 0;
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
     mTimestampVerifier.discontinuity(discontinuityForStandbyOrFlush());
     mTimestamp.clear();
     mMonotonicFrameCounter.onFlush();
@@ -7558,27 +7551,6 @@ void DirectOutputThread::flushHw_l()
     // Note: the client track in Tracks.cpp and AudioTrack.cpp
     // has a FLUSHED state but the DirectOutputThread does not;
     // those tracks will continue to show isStopped().
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-}
-
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
-status_t DirectOutputThread::getTimestamp_l(AudioTimestamp& timestamp)
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-{
-    if (mOutput != NULL) {
-        uint64_t position64;
-        if (mOutput->getPresentationPosition(&position64, &timestamp.mTime) == OK) {
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
-// QTI_BEGIN: 2019-04-02: Audio: audioflinger: fix sub-overflow detected by ubsan
-            timestamp.mPosition = (position64 <= (mFramesWrittenAtStandby + mFramesWrittenForSleep)) ?
-                   0 : (uint32_t) (position64 - mFramesWrittenAtStandby - mFramesWrittenForSleep);
-// QTI_END: 2019-04-02: Audio: audioflinger: fix sub-overflow detected by ubsan
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-            return NO_ERROR;
-        }
-    }
-    return INVALID_OPERATION;
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
 }
 
 int64_t DirectOutputThread::computeWaitTimeNs_l() const {
@@ -7767,7 +7739,10 @@ PlaybackThread::mixer_state OffloadThread::prepareTracks_l(
         if (track->isInvalid()) {
             ALOGW("An invalidated track shouldn't be in active list");
             tracksToRemove->push_back(track);
-        } else if (track->state() == IAfTrackBase::IDLE) {
+            continue;
+        }
+
+        if (track->state() == IAfTrackBase::IDLE) {
             ALOGW("An idle track shouldn't be in active list");
             continue;
         }
@@ -7906,7 +7881,12 @@ PlaybackThread::mixer_state OffloadThread::prepareTracks_l(
                             if ((mDrainSequence & 1) == 0) {
                                 mSleepTimeUs = 0;
                                 mStandbyTimeNs = systemTime() + mStandbyDelayNs;
-                                mixerStatus = MIXER_DRAIN_TRACK;
+                                if (!mUseAsyncWrite) {
+                                    // Sync mode has no callbacks, so no early notify.
+                                    mixerStatus = MIXER_DRAIN_ALL;
+                                } else {
+                                    mixerStatus = MIXER_DRAIN_TRACK;
+                                }
                                 mDrainSequence += 2;
                             }
                             if (mHwPaused) {
@@ -8027,44 +8007,6 @@ void OffloadThread::flushHw_l()
     }
 }
 
-void MixerThread::onIdleMixer()
-// QTI_BEGIN: 2019-04-10: Audio: audioflinger: Throttle output if no active tracks
-{
-    PlaybackThread::onIdleMixer();
-
-    if (mFastMixer == 0) {
-        return;
-    }
-
-    if (!mHwSupportsSuspend) {
-        return;
-    }
-
-    if (mStandbyDelayNs > seconds(1)) {
-        mIdleTimeOffsetUs = seconds(1)/1000LL - mIdleSleepTimeUs;
-    }
-
-    FastMixerStateQueue *sq = mFastMixer->sq();
-    FastMixerState *state = sq->begin();
-    if (!(state->mCommand & FastMixerState::IDLE)) {
-        state->mCommand = FastMixerState::COLD_IDLE;
-        state->mColdFutexAddr = &mFastMixerFutex;
-        state->mColdGen++;
-        mFastMixerFutex = 0;
-
-        // cold idle fastmixer only after draining a whole pipe sink
-        uint32_t delayMs =
-            (uint32_t)((mNormalFrameCount + mFrameCount) * 1000 / mSampleRate);
-        usleep(delayMs * 1000);
-
-        sq->end();
-        sq->push(FastMixerStateQueue::BLOCK_UNTIL_ACKED);
-    } else {
-        sq->end(false /*didModify*/);
-    }
-}
-
-// QTI_END: 2019-04-10: Audio: audioflinger: Throttle output if no active tracks
 // ----------------------------------------------------------------------------
 
 /* static */
@@ -8723,9 +8665,12 @@ void RecordThread::onClientFrozen(pid_t pid)
 bool RecordThread::threadLoop()
 {
     nsecs_t lastWarning = 0;
+    static const bool kDesktopRecordRealtimePriority =
+            property_get_bool("ro.audio.dras.audioflinger_input_realtime_priority", false);
 
-    if (mType == RECORD && mSampleRate > 0 &&
-            mFrameCount * MILLIS_PER_SECOND / mSampleRate < kNormalPriorityCapturePeriodMs) {
+    if (mType == RECORD && (kDesktopRecordRealtimePriority ||
+            (mSampleRate > 0 && mFrameCount * MILLIS_PER_SECOND / mSampleRate <
+             kNormalPriorityCapturePeriodMs))) {
         boostThreadPriority(kPriorityMinRT);
     }
 
@@ -9416,7 +9361,7 @@ sp<IAfRecordTrack> RecordThread::createRecordTrack_l(
         const auto res = mAfThreadCallback->getPermissionProvider().checkPermission(
                 CAPTURE_AUDIO_HOTWORD,
                 attributionSource.uid);
-        if (!res.ok()) {
+        if (!res.has_value()) {
             lStatus = aidl_utils::statusTFromBinderStatus(res.error());
         }
         if (!res.value()) {
@@ -9761,11 +9706,23 @@ status_t RecordThread::getActiveMicrophones(
         std::vector<media::MicrophoneInfoFw>* activeMicrophones) const
 {
     ALOGV("RecordThread::getActiveMicrophones");
-     audio_utils::lock_guard _l(mutex());
-    if (!isStreamInitialized_l()) {
+    const sp<StreamInHalInterface> stream = getStreamIfInitialized();
+    if (stream == nullptr) {
         return NO_INIT;
     }
-    status_t status = mInput->stream->getActiveMicrophones(activeMicrophones);
+    std::vector<MicrophoneInfoHal> halMicrophones;
+    status_t status = stream->getActiveMicrophones(&halMicrophones);
+    if (status == NO_ERROR) {
+        activeMicrophones->clear();
+        activeMicrophones->reserve(halMicrophones.size());
+        for (const auto& halMic : halMicrophones) {
+            media::MicrophoneInfoFw frameworkMic;
+            frameworkMic.info = halMic.info;
+            frameworkMic.dynamic = halMic.dynamic;
+            frameworkMic.portId = 0;
+            activeMicrophones->push_back(std::move(frameworkMic));
+        }
+    }
     return status;
 }
 
@@ -9773,21 +9730,15 @@ status_t RecordThread::setPreferredMicrophoneDirection(
             audio_microphone_direction_t direction)
 {
     ALOGV("setPreferredMicrophoneDirection(%d)", direction);
-     audio_utils::lock_guard _l(mutex());
-    if (!isStreamInitialized_l()) {
-        return NO_INIT;
-    }
-    return mInput->stream->setPreferredMicrophoneDirection(direction);
+    const sp<StreamInHalInterface> stream = getStreamIfInitialized();
+    return stream != nullptr ? stream->setPreferredMicrophoneDirection(direction) : NO_INIT;
 }
 
 status_t RecordThread::setPreferredMicrophoneFieldDimension(float zoom)
 {
     ALOGV("setPreferredMicrophoneFieldDimension(%f)", zoom);
-     audio_utils::lock_guard _l(mutex());
-    if (!isStreamInitialized_l()) {
-        return NO_INIT;
-    }
-    return mInput->stream->setPreferredMicrophoneFieldDimension(zoom);
+    const sp<StreamInHalInterface> stream = getStreamIfInitialized();
+    return stream != nullptr ? stream->setPreferredMicrophoneFieldDimension(zoom) : NO_INIT;
 }
 
 status_t RecordThread::shareAudioHistory(
@@ -10377,12 +10328,6 @@ status_t RecordThread::createAudioPatch_l(const struct audio_patch* patch,
         }
     }
 
-// QTI_BEGIN: 2022-10-06: Audio: audioflinger: Fix device routing metadata
-    // Force meteadata update before a route change
-    mActiveTracks.setHasChanged();
-    updateMetadata_l();
-
-// QTI_END: 2022-10-06: Audio: audioflinger: Fix device routing metadata
     if (mInput->audioHwDev->supportsAudioPatches()) {
         const sp<DeviceHalInterface>& hwDevice = mInput->audioHwDev->hwDevice();
         status = hwDevice->createAudioPatch(patch->num_sources,
@@ -10411,6 +10356,8 @@ status_t RecordThread::createAudioPatch_l(const struct audio_patch* patch,
         track->logEndInterval();
         track->logBeginInterval(pathSourcesAsString);
     }
+    // Force meteadata update after a route change
+    mActiveTracks.setHasChanged();
 
     return status;
 }
@@ -10422,18 +10369,14 @@ status_t RecordThread::releaseAudioPatch_l(const audio_patch_handle_t handle)
     mPatch = audio_patch{};
     mInDeviceTypeAddr.reset();
 
-// QTI_BEGIN: 2022-10-06: Audio: audioflinger: Fix device routing metadata
-    // Force meteadata update before a route change
-    mActiveTracks.setHasChanged();
-    updateMetadata_l();
-
-// QTI_END: 2022-10-06: Audio: audioflinger: Fix device routing metadata
     if (mInput->audioHwDev->supportsAudioPatches()) {
         const sp<DeviceHalInterface>& hwDevice = mInput->audioHwDev->hwDevice();
         status = hwDevice->releaseAudioPatch(handle);
     } else {
         status = mInput->stream->legacyReleaseAudioPatch();
     }
+    // Force meteadata update after a route change
+    mActiveTracks.setHasChanged();
 
     return status;
 }
@@ -10658,6 +10601,8 @@ MmapThreadHandle::MmapThreadHandle(const sp<IAfMmapThread>& thread)
     : mThread(thread)
 {
     assert(thread != 0); // thread must start non-null and stay non-null
+    setMinSchedulerPolicy(SCHED_NORMAL, ANDROID_PRIORITY_URGENT_AUDIO);
+    setInheritRt(true);
 }
 
 // MmapStreamInterface could be directly implemented by MmapThread excepting this
@@ -10720,12 +10665,17 @@ binder::Status MmapThreadHandle::createTrack(
             VALUE_OR_RETURN_BINDER_STATUS(aidl2legacy_AudioAttributes_audio_attributes_t(attr));
     audio_port_handle_t portId = AUDIO_PORT_HANDLE_NONE;
     audio_io_handle_t ioHandle = AUDIO_IO_HANDLE_NONE;
-    const status_t status = mThread->createTrack(legacyClient, legacyAttr, &portId, &ioHandle);
+    android::media::SharedFileRegion sharedFileRegion;
+    const status_t status = mThread->createTrack(legacyClient, legacyAttr, &portId, &ioHandle,
+            &sharedFileRegion);
     if (status == NO_ERROR) {
         _aidl_return->portId = VALUE_OR_RETURN_BINDER_STATUS(
                 legacy2aidl_audio_port_handle_t_int32_t(portId));
         _aidl_return->ioHandle = VALUE_OR_RETURN_BINDER_STATUS(
                 legacy2aidl_audio_io_handle_t_int32_t(ioHandle));
+        if (sharedFileRegion.fd.get() != -1) {
+            _aidl_return->sharedFileRegion = std::move(sharedFileRegion);
+        }
     }
     return aidl_utils::binderStatusFromStatusT(status);
 }
@@ -10906,7 +10856,8 @@ status_t MmapThread::exitStandby_l()
 status_t MmapThread::createTrack(const AudioClient& client,
                                  const audio_attributes_t& attr,
                                  audio_port_handle_t* portId,
-                                 audio_io_handle_t* ioHandle)
+                                 audio_io_handle_t* ioHandle,
+                                 android::media::SharedFileRegion* sharedFileRegion)
 {
     audio_utils::lock_guard l(mutex());
     if (mHalStream == 0) {
@@ -11002,6 +10953,9 @@ status_t MmapThread::createTrack(const AudioClient& client,
     mTracks.add(track);
     *portId = localPortId;
     *ioHandle = mId;
+
+    track->populateControlBlock(sharedFileRegion);
+
     ALOGD("%s, created track, handle=%d", __func__, localPortId);
     return NO_ERROR;
 }
@@ -11498,12 +11452,6 @@ NO_THREAD_SAFETY_ANALYSIS  // elease and re-acquire mutex()
         }
     }
 
-// QTI_BEGIN: 2022-10-06: Audio: audioflinger: Fix device routing metadata
-    // Force meteadata update before a route change
-    mActiveTracks.setHasChanged();
-    updateMetadata_l();
-
-// QTI_END: 2022-10-06: Audio: audioflinger: Fix device routing metadata
     // For mmap streams, once the routing has changed, they will be disconnected. It should be
     // okay to notify the client earlier before the new patch creation.
     if (!areDeviceIdsEqual(deviceIds, mDeviceIds)) {
@@ -11541,6 +11489,8 @@ NO_THREAD_SAFETY_ANALYSIS  // elease and re-acquire mutex()
         mPatch = *patch;
         mDeviceIds = deviceIds;
     }
+    // Force meteadata update after a route change
+    mActiveTracks.setHasChanged();
 
     const std::string patchSourcesAsString = isOutput() ? "" : patchSourcesToString(patch);
     const std::string patchSinksAsString = isOutput() ? patchSinksToString(patch) : "";
@@ -11955,7 +11905,11 @@ void MmapPlaybackThread::toAudioPortConfig(struct audio_port_config* config)
 status_t MmapPlaybackThread::getObservablePosition(uint64_t* position,
         int64_t* timeNanos) const
 {
-    if (mOutput == nullptr) {
+    if (position == nullptr || timeNanos == nullptr) {
+        return BAD_VALUE;
+    }
+    audio_utils::lock_guard l(mutex());
+    if (!isStreamInitialized_l()) {
         return NO_INIT;
     }
     struct timespec timestamp;
@@ -11984,7 +11938,7 @@ void MmapPlaybackThread::onWakeUp() {
         callback = mCallback.promote();
         auto aidl = legacy2aidl_timer_queue_handle_t_TimerQueueHandle(mWakeUpHandle);
         mWakeUpHandle = audio_utils::TimerQueue::INVALID_HANDLE;
-        if (!aidl.ok()) {
+        if (!aidl.has_value()) {
             return;
         }
         handle = aidl.value();
@@ -12059,6 +12013,9 @@ status_t MmapPlaybackThread::setPlaybackParameters(
     const audio_playback_rate_t legacy = VALUE_OR_RETURN_STATUS(
             aidl2legacy_AudioPlaybackRate_audio_playback_rate_t(rate));
     audio_utils::lock_guard lock(mutex());
+    if (!isStreamInitialized_l()) {
+        return NO_INIT;
+    }
     return mOutput->stream->setPlaybackRateParameters(legacy);
 }
 
@@ -12066,6 +12023,9 @@ status_t MmapPlaybackThread::getPlaybackParameters(media::audio::common::AudioPl
     audio_playback_rate_t legacy;
     {
         audio_utils::lock_guard lock(mutex());
+        if (!isStreamInitialized_l()) {
+            return NO_INIT;
+        }
         if (status_t status = mOutput->stream->getPlaybackRateParameters(&legacy);
             status != NO_ERROR) {
             ALOGE("%s failed, result=%d", __func__, status);
@@ -12122,6 +12082,10 @@ void MmapPlaybackThread::dumpInternals_l(int fd, const Vector<String16>& args)
     dprintf(fd, "  Master volume: %f Master mute %d\n", mMasterVolume, mMasterMute);
     dprintf(fd, "  TimerQueueCallbacks: %d\n", mTimerQueueCallbacks.load());
     dprintf(fd, "  TimerQueueCallback Ms: %lf\n", mTimerQueueCallbackNs.load() * 1e-6);
+    if (const auto processor = mMelProcessor.load()) {
+        dprintf(fd, "  MelProcessor: Patch PortId: %d  RS2: %0.2f\n",
+                processor->getDeviceId(), processor->getOutputRs2UpperBound());
+    }
 }
 
 /* static */
@@ -12216,7 +12180,11 @@ void MmapCaptureThread::toAudioPortConfig(struct audio_port_config* config)
 status_t MmapCaptureThread::getObservablePosition(
         uint64_t* position, int64_t* timeNanos) const
 {
-    if (mInput == nullptr) {
+    if (position == nullptr || timeNanos == nullptr) {
+        return BAD_VALUE;
+    }
+    audio_utils::lock_guard l(mutex());
+    if (!isStreamInitialized_l()) {
         return NO_INIT;
     }
     return mInput->getCapturePosition((int64_t*)position, timeNanos);

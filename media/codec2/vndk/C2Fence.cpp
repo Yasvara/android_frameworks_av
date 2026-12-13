@@ -43,7 +43,6 @@ public:
 
         SYNC_FENCE        = 3,
         PIPE_FENCE        = 4,
-        ANDROID_FENCE     = 5,
     };
 
     // magic numbers for native handles
@@ -141,38 +140,6 @@ bool C2Fence::isHW() const {
         return mImpl->isHW();
     }
     return false;
-}
-
-C2Handle *C2Fence::handle() const {
-    native_handle_t* h = nullptr;
-
-    Impl::type_t type = mImpl ? mImpl->type() : Impl::NULL_FENCE;
-    switch (type) {
-        case Impl::NULL_FENCE:
-            h = native_handle_create(0, 1);
-            if (!h) {
-                ALOGE("Failed to allocate native handle for Null fence");
-                return nullptr;
-            }
-            h->data[0] = type;
-            break;
-        case Impl::SURFACE_FENCE:
-            ALOGE("Cannot create native handle from surface fence");
-            break;
-        case Impl::ANDROID_FENCE:
-            h = native_handle_create(1, 1);
-            if (!h) {
-                ALOGE("Failed to allocate native handle for Android fence");
-                return nullptr;
-            }
-            h->data[0] = mImpl->fd();
-            h->data[1] = type;
-            break;
-        default:
-            ALOGE("Unsupported fence type");
-            break;
-    }
-    return reinterpret_cast<C2Handle*>(h);
 }
 
 /**
@@ -522,12 +489,6 @@ C2Fence _C2FenceFactory::CreateSyncFence(int fenceFd, bool validate) {
     return C2Fence(p);
 }
 
-// QTI_BEGIN: 2024-09-19: Video: Codec2: Fence cleanup change
-C2Fence _C2FenceFactory::CreateSyncFence(int fenceFd) {
-    return CreateSyncFence(fenceFd, true);
-}
-
-// QTI_END: 2024-09-19: Video: Codec2: Fence cleanup change
 C2Fence _C2FenceFactory::CreateUnorderedMultiSyncFence(
         const std::vector<int>& fenceFds, c2_status_t *status) {
     if (status) {

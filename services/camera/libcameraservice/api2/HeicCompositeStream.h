@@ -34,12 +34,15 @@
 #include <ultrahdr/gainmapmetadata.h>
 
 #include "CompositeStream.h"
+#include <gtest/gtest_prod.h>
 
 namespace android {
 namespace camera3 {
 
 class HeicCompositeStream : public CompositeStream, public Thread,
         public CpuConsumer::FrameAvailableListener {
+    FRIEND_TEST(HeicCompositeStreamTest, BufferSizeValidation);
+
 public:
     HeicCompositeStream(sp<CameraDeviceBase> device,
             wp<hardware::camera2::ICameraDeviceCallbacks> cb);
@@ -345,11 +348,6 @@ private:
 
     bool mHDRGainmapEnabled = false;
 
-// QTI_BEGIN: 2025-03-20: Camera: Enable P010 with HLG10 for HEIC format
-    // Used to check if dynamic profile is HLG10
-    bool mDynamicProfileHLG10    = false;
-
-// QTI_END: 2025-03-20: Camera: Enable P010 with HLG10 for HEIC format
     // UltraHDR tonemap color and format aspects
     static constexpr uhdr_img_fmt_t kUltraHdrInputFmt = UHDR_IMG_FMT_24bppYCbCrP010;
     static constexpr uhdr_color_gamut kUltraHdrInputGamut = UHDR_CG_BT_2100;

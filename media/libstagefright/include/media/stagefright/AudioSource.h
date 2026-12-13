@@ -49,13 +49,19 @@ struct AudioSource : public MediaSource,
         audio_microphone_direction_t selectedMicDirection = MIC_DIRECTION_UNSPECIFIED,
         float selectedMicFieldDimension = MIC_FIELD_DIMENSION_NORMAL);
 
-// QTI_BEGIN: 2022-04-08: Audio: av: add support for compress audio recording
-    /* a default constructor for non-pcm format */
-    AudioSource() {}
+    // Legacy constructor kept for vendor dependencies
+    AudioSource(
+        const audio_attributes_t *attr,
+        const String16 &opPackageName,
+        uint32_t sampleRate,
+        uint32_t channels,
+        uint32_t outSampleRate = 0,
+        uid_t uid = -1,
+        pid_t pid = -1,
+        audio_port_handle_t selectedDeviceId = AUDIO_PORT_HANDLE_NONE,
+        audio_microphone_direction_t selectedMicDirection = MIC_DIRECTION_UNSPECIFIED,
+        float selectedMicFieldDimension = MIC_FIELD_DIMENSION_NORMAL);
 
-    virtual int64_t getFirstSampleSystemTimeUs() { return -1LL; }
-
-// QTI_END: 2022-04-08: Audio: av: add support for compress audio recording
     status_t initCheck() const;
 
     virtual status_t start(MetaData *params = NULL);
@@ -85,6 +91,7 @@ struct AudioSource : public MediaSource,
 protected:
     virtual ~AudioSource();
 
+private:
     enum {
         kMaxBufferSize = 2048,
 
@@ -119,9 +126,6 @@ protected:
     int64_t mNumFramesLost;
     int64_t mNumClientOwnedBuffers;
     bool mNoMoreFramesToRead;
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-    size_t mMaxBufferSize;
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
 
     List<MediaBuffer * > mBuffersReceived;
 
@@ -136,9 +140,7 @@ protected:
     void queueInputBuffer_l(MediaBuffer *buffer, int64_t timeUs);
     void releaseQueuedFrames_l();
     void waitOutstandingEncodingFrames_l();
-// QTI_BEGIN: 2018-02-19: Audio: frameworks/av: enable audio extended features
-    virtual status_t reset();
-// QTI_END: 2018-02-19: Audio: frameworks/av: enable audio extended features
+    status_t reset();
 
     // IAudioRecordCallback implementation
     size_t onMoreData(const AudioRecord::Buffer&) override;

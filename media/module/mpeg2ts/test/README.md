@@ -5,7 +5,7 @@ The Mpeg2TS Unit Test Suite validates the functionality of the libraries present
 
 Run the following steps to build the test suite:
 ```
-mmm frameworks/av/media/module/mpeg2ts/test/
+mmm frameworks/av/media/libstagefright/mpeg2ts/test/
 ```
 
 The 32-bit binaries will be created in the following path : ${OUT}/data/nativetest/

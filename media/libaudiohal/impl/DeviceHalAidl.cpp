@@ -586,17 +586,18 @@ status_t DeviceHalAidl::openOutputStream(
     const bool isDirect = isBitPositionFlagSet(
             aidlOutputFlags, AudioOutputFlags::DIRECT);
     std::shared_ptr<OutputStreamCallbackAidl> streamCb;
+    std::optional<ndk::SpAIBinder> cbBinder;
     if (isAsynchronous) {
         streamCb = ndk::SharedRefBase::make<OutputStreamCallbackAidl>(this);
-        ndk::SpAIBinder binder = streamCb->asBinder();
-        AIBinder_setMinSchedulerPolicy(binder.get(), SCHED_NORMAL, ANDROID_PRIORITY_AUDIO);
-        AIBinder_setInheritRt(binder.get(), true);
+        cbBinder = streamCb->asBinder();
+        AIBinder_setMinSchedulerPolicy(cbBinder->get(), SCHED_NORMAL, ANDROID_PRIORITY_AUDIO);
+        AIBinder_setInheritRt(cbBinder->get(), true);
         args.callback = streamCb;
     }
     auto eventCb = ndk::SharedRefBase::make<OutputStreamEventCallbackAidl>(this);
-    ndk::SpAIBinder binder = eventCb->asBinder();
-    AIBinder_setMinSchedulerPolicy(binder.get(), SCHED_NORMAL, ANDROID_PRIORITY_AUDIO);
-    AIBinder_setInheritRt(binder.get(), true);
+    ndk::SpAIBinder evtCbBinder = eventCb->asBinder();
+    AIBinder_setMinSchedulerPolicy(evtCbBinder.get(), SCHED_NORMAL, ANDROID_PRIORITY_AUDIO);
+    AIBinder_setInheritRt(evtCbBinder.get(), true);
 
     if (isOffload || isHwAvSync) {
         args.offloadInfo = aidlConfig.offloadInfo;
@@ -617,7 +618,7 @@ status_t DeviceHalAidl::openOutputStream(
         return NO_INIT;
     }
     auto stream = sp<StreamOutHalAidl>::make(*config, std::move(context), aidlPatch.latenciesMs[0],
-            std::move(ret.stream), mVendorExt, this /*callbackBroker*/);
+            std::move(ret.stream), mVendorExt, getInstanceName(), this /*callbackBroker*/);
     *outStream = stream;
     /* StreamOutHalInterface* */ void* cbCookie = (*outStream).get();
     {
@@ -704,7 +705,7 @@ status_t DeviceHalAidl::openInputStream(
         return NO_INIT;
     }
     *inStream = sp<StreamInHalAidl>::make(*config, std::move(context), aidlPatch.latenciesMs[0],
-            std::move(ret.stream), mVendorExt, this /*micInfoProvider*/);
+            std::move(ret.stream), mVendorExt, getInstanceName(), this /*micInfoProvider*/);
     {
         std::lock_guard l(mLock);
         mMapper.addStream(*inStream, mixPortConfig.id, aidlPatch.id);

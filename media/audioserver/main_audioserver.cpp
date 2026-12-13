@@ -17,9 +17,6 @@
 #define LOG_TAG "audioserver_main"
 //#define LOG_NDEBUG 0
 
-// QTI_BEGIN: 2020-04-01: Audio: audioserver : dynamically instantiate vraudioservice.
-#include <dlfcn.h>
-// QTI_END: 2020-04-01: Audio: audioserver : dynamically instantiate vraudioservice.
 #include <algorithm>
 
 #include <fcntl.h>
@@ -27,16 +24,19 @@
 #include <sys/wait.h>
 #include <cutils/properties.h>
 
+// go/keep-sorted start
+#include <android/media/IAudioFlingerService.h>
 #include <android/media/audio/common/AudioMMapPolicy.h>
 #include <android/media/audio/common/AudioMMapPolicyInfo.h>
 #include <android/media/audio/common/AudioMMapPolicyType.h>
-#include <android/media/IAudioFlingerService.h>
+#include <audio_utils/threads.h>
 #include <binder/IPCThreadState.h>
-#include <binder/ProcessState.h>
 #include <binder/IServiceManager.h>
+#include <binder/ProcessState.h>
 #include <hidl/HidlTransportSupport.h>
 #include <mediautils/LimitProcessMemory.h>
 #include <utils/Log.h>
+// go/keep-sorted end
 
 // from include_dirs
 #include "AudioFlinger.h"
@@ -46,49 +46,19 @@
 
 using namespace android;
 
-// QTI_BEGIN: 2020-04-01: Audio: audioserver : dynamically instantiate vraudioservice.
-constexpr const char kLibVRAudioPath [] = "libvraudio.so";
-
-void instantiateVRAudioServer() {
-    void *vrLibHandle = dlopen(kLibVRAudioPath, RTLD_NOW | RTLD_NODELETE);
-    if (vrLibHandle == nullptr)
-        ALOGI("Failed to load library: %s (%s)", kLibVRAudioPath, dlerror());
-    else {
-        auto instantiate = reinterpret_cast<void (*)()>(dlsym(vrLibHandle, "instantiate"));
-        if (instantiate == nullptr)
-            ALOGW("Failed to find symbol: instantiate (%s)", dlerror());
-        else
-            instantiate();
-    }
-}
-
-// QTI_END: 2020-04-01: Audio: audioserver : dynamically instantiate vraudioservice.
 using android::media::audio::common::AudioMMapPolicy;
 using android::media::audio::common::AudioMMapPolicyInfo;
 using android::media::audio::common::AudioMMapPolicyType;
 
-// QTI_BEGIN: 2023-09-27: Audio: audioserver: register the IHalAdapterVendorExtension(IHAVE)
-void registerIHalAdapterVendorExtension() {
-    constexpr char kLibPath[] = "libaudiohalvendorextn.so";
-    void *libHandle = dlopen(kLibPath, RTLD_NOW | RTLD_NODELETE);
-    if (libHandle == nullptr) {
-        ALOGE("Failed to load library: %s (%s)", kLibPath, dlerror());
-        return;
-    }
-
-    auto registerInterface =
-        reinterpret_cast<void (*)()>(dlsym(libHandle, "registerInterface"));
-    if (registerInterface == nullptr) {
-        ALOGE("Failed to find symbol(registerInterface): error (%s)",
-              dlerror());
-        return;
-    }
-    registerInterface();
-}
-
-// QTI_END: 2023-09-27: Audio: audioserver: register the IHalAdapterVendorExtension(IHAVE)
 int main(int argc __unused, char **argv __unused)
 {
+    // Niceness update to ensure enough priority during audioserver restart as
+    // system server (audio service) is pending the native audio services.
+    if (const status_t status = audio_utils::set_thread_priority(
+                audio_utils::nice_to_unified_priority(ANDROID_PRIORITY_AUDIO));
+            status != OK) {
+        ALOGW("%s: set_thread_priority failed with status %d", __func__, status);
+    }
     SLOGI("%s: starting", __func__);
     const auto startTime = std::chrono::steady_clock::now();
     // TODO: update with refined parameters
@@ -98,14 +68,6 @@ int main(int argc __unused, char **argv __unused)
         20 /* upper limit as percentage of physical RAM */);
 
     signal(SIGPIPE, SIG_IGN);
-
-        // TODO whether it should be part of audioserver
-#ifndef TARGET_IS_QLMD
-    instantiateVRAudioServer();
-#endif
-
-    // Make sure IHAVE is registered before AudioFlinger
-    registerIHalAdapterVendorExtension();
 
     android::hardware::configureRpcThreadpool(4, false /*callerWillJoin*/);
 

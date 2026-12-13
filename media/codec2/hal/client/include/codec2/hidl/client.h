@@ -26,6 +26,7 @@
 #include <android/native_window_aidl.h>
 #include <gui/FrameTimestamps.h>
 #include <gui/IGraphicBufferProducer.h>
+#include <gui/Surface.h>
 #include <hidl/HidlSupport.h>
 #include <utils/StrongPointer.h>
 
@@ -234,17 +235,6 @@ struct Codec2Client : public Codec2ConfigurableClient {
             std::shared_ptr<C2Buffer> const& dst);
 
     std::shared_ptr<C2ParamReflector> getParamReflector();
-
-    /**
-     * Batch version of getParamReflector()->describe(). Fetches struct
-     * descriptors for multiple core indices in a single getStructDescriptors
-     * binder call, instead of one binder call per index.
-     *
-     * \param coreIndices vector of core indices to describe
-     * \return map from core index to struct descriptor
-     */
-    std::map<uint32_t, std::unique_ptr<C2StructDescriptor>> describeStructs(
-            const std::vector<uint32_t>& coreIndices);
 
     // Returns the list of IComponentStore service names that are available on
     // the device. This list is specified at the build time in manifest files.
@@ -484,11 +474,8 @@ struct Codec2Client::Component : public Codec2Client::Configurable {
 
     // Set the output surface to be used with a blockpool previously created by
     // createBlockPool().
-    c2_status_t setOutputSurface(
-            C2BlockPool::local_id_t blockPoolId,
-            const sp<IGraphicBufferProducer>& surface,
-            uint32_t generation,
-            int maxDequeueBufferCount);
+    c2_status_t setOutputSurface(C2BlockPool::local_id_t blockPoolId, const sp<Surface>& surface,
+                                 uint32_t generation, int maxDequeueBufferCount);
 
     // Extract a slot number from of the block, then call
     // IGraphicBufferProducer::queueBuffer().
@@ -506,16 +493,28 @@ struct Codec2Client::Component : public Codec2Client::Configurable {
     // destruction, UNKNOWN_ERROR will be returned.
     //
     // Otherwise, the return value from queueBuffer() will be returned.
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+    status_t queueToOutputSurface(const C2ConstGraphicBlock& block,
+                                  const SurfaceQueueBufferInput& input,
+                                  SurfaceQueueBufferOutput* output);
+#else
     status_t queueToOutputSurface(
             const C2ConstGraphicBlock& block,
             const QueueBufferInput& input,
             QueueBufferOutput* output);
+#endif
 
     // configure consumer usage.
-    uint64_t configConsumerUsage(const sp<IGraphicBufferProducer>& surface);
+    uint64_t configConsumerUsage(const sp<Surface>& surface);
 
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+    // Retrieve a single frame's timestamp from the output surface.
+    status_t getFrameTimestamps(uint64_t frameNumber, nsecs_t* outLatchTime,
+                                nsecs_t* outDisplayPresentTime);
+#else
     // Retrieve frame event history from the output surface.
     void pollForRenderedFrames(FrameEventHistoryDelta* delta);
+#endif
 
     // Set max dequeue count for output surface.
     void setOutputSurfaceMaxDequeueCount(int maxDequeueCount);
@@ -552,6 +551,8 @@ struct Codec2Client::Component : public Codec2Client::Configurable {
             const C2String &name,
             const std::shared_ptr<Listener> &listener,
             const std::shared_ptr<Component> &comp);
+
+    ::ndk::SpAIBinder getAidlBase() const;
 
     // base cannot be null.
     Component(const sp<HidlBase>& base);

@@ -566,9 +566,6 @@ private:
     static VideoEncoderCap* createDefaultH263VideoEncoderCap();
     static VideoEncoderCap* createDefaultM4vVideoEncoderCap();
     static AudioEncoderCap* createDefaultAmrNBEncoderCap();
-// QTI_BEGIN: 2018-02-19: Audio: frameworks/av: enable audio extended features
-    static AudioEncoderCap* createDefaultLpcmEncoderCap();
-// QTI_END: 2018-02-19: Audio: frameworks/av: enable audio extended features
 
     static int findTagForName(const NameToTagMap *map, size_t nMappings, const char *name);
 
@@ -657,29 +654,6 @@ private:
 
     RequiredProfiles *mRequiredProfileRefs;
     Vector<int>              mCameraIds;
-// QTI_BEGIN: 2023-11-22: Core: libmedia: Add support for media profiles override
-
-    /* Qspa handles */
-    struct MediaProfiles_override {
-        Vector<int> mCameraIds_override;
-        Vector<std::string> mVideoEncoders_override;
-        Vector<std::string> mAudioEncoders_override;
-        Vector<std::string> mVideoDecoders_override;
-        Vector<std::string> mAudioDecoders_override;
-        Vector<std::string> mEncoderOutputFileFormats_override;
-        ~MediaProfiles_override() {};
-    };
-
-    static MediaProfiles_override *mMediaProfiles_override;
-    static MediaProfiles_override *parseOverrideXmlFile(const char *xml);
-    static void startOverrideXmlElementHandler(void *userData, const char *name, const char **atts);
-    static MediaProfiles* createInstanceFromXmlFile_override(const char *xml,
-            MediaProfiles_override *profiles_overide);
-     // Customized element tag handler for parsing the xml configuration file.
-    static void startElementHandler_override(void *userData, const char *name, const char **atts);
-
-
-// QTI_END: 2023-11-22: Core: libmedia: Add support for media profiles override
 };
 
 }; // namespace android

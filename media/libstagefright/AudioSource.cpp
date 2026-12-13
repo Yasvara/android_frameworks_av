@@ -32,10 +32,6 @@
 #include <media/stagefright/foundation/ALooper.h>
 #include <cutils/properties.h>
 
-// QTI_BEGIN: 2020-06-10: Audio: libstagefright: check for audio source aggregate before initialization
-#include <stagefright/AVExtensions.h>
-
-// QTI_END: 2020-06-10: Audio: libstagefright: check for audio source aggregate before initialization
 namespace android {
 
 using content::AttributionSourceState;
@@ -46,13 +42,30 @@ void AudioSource::onOverrun() {
 }
 
 AudioSource::AudioSource(
-        const audio_attributes_t *attr, const AttributionSourceState& attributionSource,
+    const audio_attributes_t *attr, const AttributionSourceState& attributionSource,
+    uint32_t sampleRate, uint32_t channelCount, uint32_t outSampleRate,
+    audio_port_handle_t selectedDeviceId,
+    audio_microphone_direction_t selectedMicDirection,
+    float selectedMicFieldDimension)
+{
+  set(attr, attributionSource, sampleRate, channelCount, outSampleRate, selectedDeviceId,
+      selectedMicDirection, selectedMicFieldDimension);
+}
+
+AudioSource::AudioSource(
+        const audio_attributes_t *attr, const String16 &opPackageName,
         uint32_t sampleRate, uint32_t channelCount, uint32_t outSampleRate,
-        audio_port_handle_t selectedDeviceId,
+        uid_t uid, pid_t pid, audio_port_handle_t selectedDeviceId,
         audio_microphone_direction_t selectedMicDirection,
         float selectedMicFieldDimension)
 {
-  set(attr, attributionSource, sampleRate, channelCount, outSampleRate, selectedDeviceId,
+    // TODO b/182392769: use attribution source util
+    AttributionSourceState attributionSource;
+    attributionSource.packageName = VALUE_OR_FATAL(legacy2aidl_String16_string(opPackageName));
+    attributionSource.uid = VALUE_OR_FATAL(legacy2aidl_uid_t_int32_t(uid));
+    attributionSource.pid = VALUE_OR_FATAL(legacy2aidl_pid_t_int32_t(pid));
+    attributionSource.token = sp<BBinder>::make();
+    set(attr, attributionSource, sampleRate, channelCount, outSampleRate, selectedDeviceId,
       selectedMicDirection, selectedMicFieldDimension);
 }
 
@@ -80,19 +93,9 @@ void AudioSource::set(
    mNoMoreFramesToRead = false;
   ALOGV("sampleRate: %u, outSampleRate: %u, channelCount: %u",
         sampleRate, outSampleRate, channelCount);
-// QTI_BEGIN: 2021-09-15: Audio: frameworks/av: Support for 6 channel audio record
-  CHECK(channelCount == 1 || channelCount == 2 || channelCount == 6);
-// QTI_END: 2021-09-15: Audio: frameworks/av: Support for 6 channel audio record
+  CHECK(channelCount == 1 || channelCount == 2);
   CHECK(sampleRate > 0);
 
-// QTI_BEGIN: 2021-04-29: Audio: libstagefright: check for audio source aggregate before initialization
-  bool bAggregate = AVUtils::get()->isAudioSourceAggregate(attr, channelCount);
-  if (bAggregate) {
-      mInitCheck = NO_INIT;
-      return;
-  }
-
-// QTI_END: 2021-04-29: Audio: libstagefright: check for audio source aggregate before initialization
   size_t minFrameCount;
   status_t status = AudioRecord::getMinFrameCount(&minFrameCount,
                                                   sampleRate,
@@ -223,9 +226,7 @@ sp<MetaData> AudioSource::getFormat() {
     meta->setCString(kKeyMIMEType, MEDIA_MIMETYPE_AUDIO_RAW);
     meta->setInt32(kKeySampleRate, mSampleRate);
     meta->setInt32(kKeyChannelCount, mRecord->channelCount());
-// QTI_BEGIN: 2018-02-19: Audio: frameworks/av: enable audio extended features
-    meta->setInt32(kKeyMaxInputSize, mMaxBufferSize);
-// QTI_END: 2018-02-19: Audio: frameworks/av: enable audio extended features
+    meta->setInt32(kKeyMaxInputSize, kMaxBufferSize);
     meta->setInt32(kKeyPcmEncoding, kAudioEncodingPcm16bit);
 
     return meta;
@@ -422,11 +423,9 @@ size_t AudioSource::onMoreData(const AudioRecord::Buffer& audioBuffer) {
 
     while (numLostBytes > 0) {
         uint64_t bufferSize = numLostBytes;
-// QTI_BEGIN: 2018-02-19: Audio: frameworks/av: enable audio extended features
-        if (numLostBytes > mMaxBufferSize) {
-            numLostBytes -= mMaxBufferSize;
-            bufferSize = mMaxBufferSize;
-// QTI_END: 2018-02-19: Audio: frameworks/av: enable audio extended features
+        if (numLostBytes > kMaxBufferSize) {
+            numLostBytes -= kMaxBufferSize;
+            bufferSize = kMaxBufferSize;
         } else {
             numLostBytes = 0;
         }

@@ -32,6 +32,7 @@ cc_library_headers {
 
 cc_defaults {
     name: "libstagefright_foundation_defaults",
+    vendor_available: true,
     host_supported: true,
     double_loadable: true,
 
@@ -41,16 +42,18 @@ cc_defaults {
 
     header_libs: [
         "av-headers",
-        // this is only needed for the vendor variant that removes libbinder, but vendor
-        // target below does not allow adding header_libs.
-        "libbinder_headers",
         "libstagefright_foundation_headers",
         "media_ndk_headers",
         "media_plugin_headers",
     ],
+
     export_header_lib_headers: [
         "libstagefright_foundation_headers",
         "media_plugin_headers",
+    ],
+
+    cflags: [
+        "-Wno-multichar",
     ],
 
     shared_libs: [
@@ -91,7 +94,9 @@ cc_defaults {
 
     target: {
         vendor: {
-            // TODO: add libbinder_headers here instead of above when it becomes supported
+            header_libs: [
+                "libbinder_headers",
+            ],
             exclude_shared_libs: [
                 "libbinder",
             ],
@@ -125,38 +130,12 @@ cc_defaults {
 
 cc_library {
     name: "libstagefright_foundation",
-    vendor_available: true,
     defaults: ["libstagefright_foundation_defaults"],
     min_sdk_version: "29",
     apex_available: [
         "//apex_available:platform",
         "com.android.media",
         "com.android.media.swcodec",
-    ],
-    target: {
-        vendor: {
-            cflags: ["-D__ANDROID_VNDK__"],
-        },
-    },
-
-    cflags: [
-        "-Wno-multichar",
-        "-Werror",
-        "-Wall",
-    ],
-}
-
-cc_library {
-    name: "libstagefright_foundation_ext",
-    vendor: true,
-    defaults: ["libstagefright_foundation_defaults"],
-    host_supported: false,
-    min_sdk_version: "29",
-    cflags: [
-        "-Wno-multichar",
-        "-Werror",
-        "-Wall",
-        "-D__ANDROID_VNDK_EXT__"
     ],
 }
 
@@ -166,11 +145,8 @@ cc_library_static {
     min_sdk_version: "29",
     apex_available: ["com.android.media"],
 
-
     cflags: [
         "-Wno-multichar",
-        "-Werror",
-        "-Wall",
         "-DNO_IMEMORY",
     ],
 }
@@ -196,9 +172,6 @@ cc_library_static {
     ],
 
     header_libs: [
-        // this is only needed for the vendor variant that removes libbinder, but vendor
-        // target below does not allow adding header_libs.
-        "libbinder_headers",
         "libstagefright_foundation_headers",
         "media_ndk_headers",
         "media_plugin_headers",
@@ -206,11 +179,6 @@ cc_library_static {
 
     local_include_dirs: [
         "include/media/stagefright/foundation",
-    ],
-
-    cflags: [
-        "-Werror",
-        "-Wall",
     ],
 
     srcs: [

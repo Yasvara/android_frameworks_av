@@ -17,6 +17,7 @@
 #pragma once
 
 #include "AudioCollections.h"
+#include "AudioRoute.h"
 #include "AudioProfileVectorHelper.h"
 #include "HandleGenerator.h"
 #include <media/AudioGain.h>
@@ -31,14 +32,13 @@
 namespace android {
 
 class HwModule;
-class AudioRoute;
 
 class PolicyAudioPort : public virtual RefBase, private HandleGenerator<audio_port_handle_t>
 {
 public:
     PolicyAudioPort() = default;
 
-    virtual ~PolicyAudioPort() = default;
+    virtual ~PolicyAudioPort();
 
     virtual const std::string getTagName() const = 0;
 
@@ -68,19 +68,18 @@ public:
     // parameters are input|output, returned value is the best match.
     status_t checkCompatibleAudioProfile(uint32_t &samplingRate,
                                          audio_channel_mask_t &channelMask,
-                                         audio_format_t &format,
-                                         bool checkExactFormat,
-                                         bool checkExactChannelMask) const
+                                         audio_format_t &format) const
     {
         return checkCompatibleProfile(
                 asAudioPort()->getAudioProfiles(), samplingRate, channelMask, format,
-                asAudioPort()->getType(), asAudioPort()->getRole(),
-                checkExactFormat, checkExactChannelMask);
+                asAudioPort()->getType(), asAudioPort()->getRole());
     }
 
     void pickAudioProfile(uint32_t &samplingRate,
                           audio_channel_mask_t &channelMask,
                           audio_format_t &format) const;
+
+    static const audio_format_t sPcmFormatCompareTable[];
 
     static int compareFormats(audio_format_t format1, audio_format_t format2);
 
@@ -96,7 +95,7 @@ public:
     audio_module_handle_t getModuleHandle() const;
     uint32_t getModuleVersionMajor() const;
     const char *getModuleName() const;
-    sp<HwModule> getModule() const { return mModule; }
+    sp<HwModule> getModule() const;
 
     void addRoute(const sp<AudioRoute> &route) { mRoutes.add(route); }
     const AudioRouteVector &getRoutes() const { return mRoutes; }

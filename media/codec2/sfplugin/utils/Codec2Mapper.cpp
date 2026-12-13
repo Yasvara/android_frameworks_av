@@ -264,9 +264,6 @@ ALookup<C2Config::profile_t, int32_t> sHevcProfiles = {
     { C2Config::PROFILE_HEVC_MAIN_STILL, HEVCProfileMainStill },
     { C2Config::PROFILE_HEVC_MONO, HEVCProfileMain400 },
     { C2Config::PROFILE_HEVC_MAIN_444, HEVCProfileMain444 },
-// QTI_BEGIN: 2025-03-13: Video: frameworks/av: introduce HEVCMain10Still profile
-    { C2Config::PROFILE_HEVC_MAIN_10_STILL, HEVCProfileMain10Still},
-// QTI_END: 2025-03-13: Video: frameworks/av: introduce HEVCMain10Still profile
     { C2Config::PROFILE_HEVC_MAIN_INTRA, HEVCProfileMain },
     { C2Config::PROFILE_HEVC_MAIN_10_INTRA, HEVCProfileMain10 },
     { C2Config::PROFILE_HEVC_MAIN_10, HEVCProfileMain10HDR10 },
@@ -420,17 +417,10 @@ ALookup<C2Config::profile_t, int32_t> sAv1Profiles = {
     { C2Config::PROFILE_AV1_0, AV1ProfileMain10 },
     { C2Config::PROFILE_AV1_0, AV1ProfileMain10HDR10 },
     { C2Config::PROFILE_AV1_0, AV1ProfileMain10HDR10Plus },
-    { C2Config::PROFILE_AV1_1, AV1ProfileHigh8 },
-    { C2Config::PROFILE_AV1_1, AV1ProfileHigh10 },
-    { C2Config::PROFILE_AV1_2, AV1ProfileProfessional8 },
-    { C2Config::PROFILE_AV1_2, AV1ProfileProfessional10 },
-    { C2Config::PROFILE_AV1_2, AV1ProfileProfessional12 },
 };
 
 ALookup<C2Config::profile_t, int32_t> sAv1TenbitProfiles = {
     { C2Config::PROFILE_AV1_0, AV1ProfileMain10 },
-    { C2Config::PROFILE_AV1_1, AV1ProfileHigh10 },
-    { C2Config::PROFILE_AV1_2, AV1ProfileProfessional10 },
 };
 
 ALookup<C2Config::profile_t, int32_t> sAv1HdrProfiles = {
@@ -1026,11 +1016,7 @@ C2Mapper::GetProfileLevelMapper(std::string mediaType) {
         return std::make_shared<DolbyVisionProfileLevelMapper>();
     } else if (mediaType == MIMETYPE_VIDEO_H263) {
         return std::make_shared<H263ProfileLevelMapper>();
-    } else if (mediaType == MIMETYPE_VIDEO_HEVC
-                || mediaType == MIMETYPE_VIDEO_MVHEVC
-// QTI_BEGIN: 2025-03-13: Video: frameworks/av: introduce HEVCMain10Still profile
-                || mediaType == MIMETYPE_IMAGE_ANDROID_HEIC ) {
-// QTI_END: 2025-03-13: Video: frameworks/av: introduce HEVCMain10Still profile
+    } else if (mediaType == MIMETYPE_VIDEO_HEVC) {
         return std::make_shared<HevcProfileLevelMapper>();
     } else if (mediaType == MIMETYPE_VIDEO_MPEG2) {
         return std::make_shared<Mpeg2ProfileLevelMapper>();

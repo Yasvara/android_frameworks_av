@@ -14,9 +14,7 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 //#define LOG_NDEBUG 0
-// QTI_END: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 #define LOG_TAG "FrameDecoder"
 #define ATRACE_TAG  ATRACE_TAG_VIDEO
 #include "include/FrameDecoder.h"
@@ -25,9 +23,6 @@
 #include <binder/MemoryHeapBase.h>
 #include <gui/Surface.h>
 #include <inttypes.h>
-// QTI_BEGIN: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
-#include <media/IMediaCodecList.h>
-// QTI_END: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
 #include <media/IMediaSource.h>
 #include <media/MediaCodecBuffer.h>
 #include <media/stagefright/CodecBase.h>
@@ -36,9 +31,6 @@
 #include <media/stagefright/MediaBuffer.h>
 #include <media/stagefright/MediaCodec.h>
 #include <media/stagefright/MediaCodecConstants.h>
-// QTI_BEGIN: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
-#include <media/stagefright/MediaCodecList.h>
-// QTI_END: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
 #include <media/stagefright/MediaDefs.h>
 #include <media/stagefright/MediaErrors.h>
 #include <media/stagefright/Utils.h>
@@ -62,18 +54,13 @@ static const int64_t kBufferTimeOutUs = 10000LL; // 10 msec
 static const int64_t kAsyncBufferTimeOutUs = 2000000LL; // 2000 msec
 static const size_t kRetryCount = 100; // must be >0
 static const int64_t kDefaultSampleDurationUs = 33333LL; // 33ms
-// For codec, 0 is the highest importance; higher the number lesser important.
-// To make codec for thumbnail less important, give it a value more than 0.
-static const int kThumbnailImportance = 1;
 
-// QTI_BEGIN: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
-enum HeifMode : uint32_t {
-    DISABLE     = 0,
-    TILE        = 1,
-    ROW         = 2,
-};
+// Codec priority: 0 is realtime, 1 is non-realtime (best effort).
+// Thumbnail decoding does not have real-time constraints, so we configure it
+// as non-realtime. This allows the implementation to better manage and
+// prioritize the resources for active playback sessions.
+static constexpr int kThumbnailPriority = 1;
 
-// QTI_END: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
 sp<IMemory> allocVideoFrame(const sp<MetaData>& trackMeta,
         int32_t width, int32_t height, int32_t tileWidth, int32_t tileHeight,
         int32_t dstBpp, uint32_t bitDepth, bool allocRotated, bool metaOnly) {
@@ -254,49 +241,6 @@ bool getDstColorFormat(
     return false;
 }
 
-// QTI_BEGIN: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
-bool isFeatureSupported(const char *mimeType, const char *featureName) {
-    sp<IMediaCodecList> list = MediaCodecList::getInstance();
-    if (list == nullptr) {
-        return false;
-    }
-    size_t index = 0;
-    for (;;) {
-        ssize_t matchIndex = list->findCodecByType(mimeType, false, index);
-        if (matchIndex < 0) {
-            break;
-        }
-        index = matchIndex + 1;
-        const sp<MediaCodecInfo> info = list->getCodecInfo(matchIndex);
-        CHECK(info != nullptr);
-        sp<MediaCodecInfo::Capabilities> capabilities
-                = info->getCapabilitiesFor(mimeType);
-        if (capabilities == nullptr) {
-            continue;
-        }
-        const sp<AMessage> &details = capabilities->getDetails();
-        if (details->contains(featureName)) {
-            ALOGV("found %s support %s", info->getCodecName(), featureName);
-            return true;
-        }
-    }
-    return false;
-}
-
-// QTI_END: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
-uint32_t selectHeifMode(uint32_t gridNumInCols, uint32_t tileWidth, uint32_t tileHeight) {
-    if (gridNumInCols <= 1 || tileWidth % 512 != 0 || tileHeight % 512 !=0) {
-        return HeifMode::TILE;
-    }
-// QTI_BEGIN: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
-    constexpr const char *FEATURE_ROW_BY_ROW = "feature-heic-row-by-row-decode";
-    static uint32_t sHeifMode
-            = isFeatureSupported(MEDIA_MIMETYPE_VIDEO_HEVC, FEATURE_ROW_BY_ROW)
-                ? HeifMode::ROW : HeifMode::TILE;
-    return sHeifMode;
-}
-
-// QTI_END: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
 AsyncCodecHandler::AsyncCodecHandler(const wp<FrameDecoder>& frameDecoder) {
     mFrameDecoder = frameDecoder;
 }
@@ -414,8 +358,7 @@ bool InputBufferIndexQueue::dequeue(int32_t* index, int32_t timeOutUs) {
 
 //static
 sp<IMemory> FrameDecoder::getMetadataOnly(
-        const sp<MetaData> &trackMeta, int colorFormat, bool preferHw, bool thumbnail,
-        uint32_t bitDepth) {
+        const sp<MetaData> &trackMeta, int colorFormat, bool thumbnail, uint32_t bitDepth) {
     OMX_COLOR_FORMATTYPE dstFormat;
     ui::PixelFormat captureFormat;
     int32_t dstBpp;
@@ -433,21 +376,10 @@ sp<IMemory> FrameDecoder::getMetadataOnly(
         CHECK(trackMeta->findInt32(kKeyWidth, &width));
         CHECK(trackMeta->findInt32(kKeyHeight, &height));
 
-        int32_t gridRows = 0, gridCols = 0;
+        int32_t gridRows, gridCols;
         if (!findGridInfo(trackMeta, &tileWidth, &tileHeight, &gridRows, &gridCols)) {
             tileWidth = tileHeight = 0;
         }
-
-        if (preferHw && (selectHeifMode(gridCols, tileWidth, tileHeight) == HeifMode::ROW) &&
-                !isAvif(trackMeta)) {
-// QTI_BEGIN: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
-            // In HEIF row-by-row mode, the basic output is a row.
-            // All tiles on a row are stitched into one output, so the display
-            // info notified to Skia needs to be updated to the row size.
-            tileWidth *= gridCols;
-            gridCols = 1;
-        }
-// QTI_END: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
     }
 
     sp<IMemory> metaMem =
@@ -472,22 +404,15 @@ FrameDecoder::FrameDecoder(
         const AString &componentName,
         const sp<MetaData> &trackMeta,
         const sp<IMediaSource> &source)
-    : mIDRSent(false),
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
+    : mComponentName(componentName),
+      mUseBlockModel(false),
+      mTrackMeta(trackMeta),
+      mSource(source),
+      mDstFormat(OMX_COLOR_Format16bitRGB565),
+      mDstBpp(2),
       mHaveMoreInputs(true),
       mFirstSample(true),
-      mSource(source),
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-      mSourceStopped(false),
-      mComponentName(componentName),
-      mTrackMeta(trackMeta),
-      mDstFormat(OMX_COLOR_Format16bitRGB565),
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-      mDstBpp(2) {
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2020-08-20: Video: stagefright: FrameDecoder: set heif decoder hint
-    ALOGD("FrameDecoder created");
-// QTI_END: 2020-08-20: Video: stagefright: FrameDecoder: set heif decoder hint
+      mSourceStopped(false) {
 }
 
 FrameDecoder::~FrameDecoder() {
@@ -501,9 +426,6 @@ FrameDecoder::~FrameDecoder() {
             mSource->stop();
         }
     }
-// QTI_BEGIN: 2020-08-20: Video: stagefright: FrameDecoder: set heif decoder hint
-    ALOGD("FrameDecoder destroyed");
-// QTI_END: 2020-08-20: Video: stagefright: FrameDecoder: set heif decoder hint
 }
 
 bool isHDR(const sp<AMessage> &format) {
@@ -645,10 +567,6 @@ status_t FrameDecoder::extractInternal() {
                     (void)mDecoder->queueInputBuffer(
                             index, 0, 0, 0, MediaCodec::BUFFER_FLAG_EOS);
                     err = OK;
-// QTI_BEGIN: 2018-05-10: Video: libstagefright: fix to retrieve thumbnail for HEIF content
-                    flags |= MediaCodec::BUFFER_FLAG_EOS;
-// QTI_END: 2018-05-10: Video: libstagefright: fix to retrieve thumbnail for HEIF content
-                    mHaveMoreInputs = true;
                 } else {
                     ALOGW("Input Error: err=%d", err);
                 }
@@ -727,13 +645,7 @@ status_t FrameDecoder::extractInternal() {
                     sp<ABuffer> imageData;
                     videoFrameBuffer->meta()->findBuffer("image-data", &imageData);
                     if (mSurface != nullptr) {
-// QTI_BEGIN: 2020-07-15: Video: stagefright: FrameDecoder: fix stall during thumbnail decoding
-                        if (!shouldDropOutput(ptsUs)) {
-                            mDecoder->renderOutputBufferAndRelease(index);
-                        } else {
-                            mDecoder->releaseOutputBuffer(index);
-                        }
-// QTI_END: 2020-07-15: Video: stagefright: FrameDecoder: fix stall during thumbnail decoding
+                        mDecoder->renderOutputBufferAndRelease(index);
                         err = onOutputReceived(frameData, imageData, mOutputFormat, ptsUs, &done);
                     } else {
                         err = onOutputReceived(frameData, imageData, mOutputFormat, ptsUs, &done);
@@ -762,75 +674,125 @@ void FrameDecoder::onDecoderError(status_t err) {
     mOutputFramePending.notify_one();
 }
 
-status_t FrameDecoder::extractInternalUsingBlockModel() {
+status_t FrameDecoder::sendInputFramesUsingBlockModel(bool isInterlaced) {
+    std::shared_ptr<C2LinearBlock> outBlock;
+    bool isFirstSample = true;
+    // We will enqueue 2 frames for interlaced and
+    // only one frame frame normal media.
+    int32_t nInputFrames = 1 + isInterlaced;
     status_t err = OK;
-    MediaBufferBase* mediaBuffer = NULL;
-    int64_t ptsUs = 0LL;
-    uint32_t flags = 0;
-    int32_t index;
+    while (err == OK && nInputFrames-- > 0) {
+        outBlock.reset();
+        MediaBufferBase* mediaBuffer = NULL;
+        bool sendEos = (nInputFrames == 0);
+        size_t inputSize = 0;
+        uint32_t flags = 0;
+        int64_t ptsUs = 0;
+
+        err = mSource->read(&mediaBuffer, &mReadOptions);
+        mReadOptions.clearSeekTo();
+
+        if (err != OK) {
+            ALOGW("%s: Input Error: err=%d", __func__, err);
+            if (mediaBuffer) {
+                mediaBuffer->release();
+            }
+            mediaBuffer = NULL;
+            flags |= MediaCodec::BUFFER_FLAG_EOS;
+            // 0-sized buffer for sending EOS when errored
+            outBlock = MediaCodec::FetchLinearBlock(
+                    inputSize, {std::string{mComponentName.c_str()}});
+            if (outBlock == NULL) {
+                ALOGE("%s: Fatal Error: FetchLinearBlock returned NULL", __func__);
+                return NO_MEMORY;
+            }
+        } else if (mediaBuffer != NULL) {
+            // We copy the mediaBuffer to LinearBlock and
+            // populate with the correct flags.
+            inputSize = mediaBuffer->range_length();
+            outBlock = MediaCodec::FetchLinearBlock(
+                    inputSize, {std::string{mComponentName.c_str()}});
+            if (outBlock == NULL) {
+                ALOGE("%s: Fatal error: FetchLinearBlock returned NULL", __func__);
+                mediaBuffer->release();
+                return NO_MEMORY;
+            }
+            C2WriteView view{outBlock->map().get()};
+            if (view.error() != C2_OK) {
+                ALOGE("%s: Fatal error: failed to allocate and map a block", __func__);
+                mediaBuffer->release();
+                return NO_MEMORY;
+            }
+            if (inputSize > view.capacity()) {
+                ALOGE("Fatal error: allocated block is too small "
+                      "(input size %zu; block cap %u)",
+                      inputSize, view.capacity());
+                mediaBuffer->release();
+                return BAD_VALUE;
+            }
+            CHECK(mediaBuffer->meta_data().findInt64(kKeyTime, &ptsUs));
+            memcpy(view.base(), (const uint8_t*)mediaBuffer->data() + mediaBuffer->range_offset(),
+                   inputSize);
+            onInputReceived(
+                    view.base(), inputSize, mediaBuffer->meta_data(), isFirstSample, &flags);
+            mediaBuffer->release();
+            isFirstSample = false;
+
+            // onInputReceived could add this flag, but we want to handle EOS on our own.
+            flags &= ~MediaCodec::BUFFER_FLAG_EOS;
+            if (sendEos) {
+                flags |= MediaCodec::BUFFER_FLAG_EOS;
+            }
+        } else {
+            ALOGE("%s: Cannot get buffers from source", __func__);
+            return ERROR_MALFORMED;
+        }
+
+        int32_t index;
+        if (!mInputBufferIndexQueue.dequeue(&index, kAsyncBufferTimeOutUs)) {
+            return TIMED_OUT;
+        }
+
+        std::vector<AccessUnitInfo> infoVec;
+        infoVec.emplace_back(flags, inputSize, ptsUs);
+        sp<BufferInfosWrapper> infos = new BufferInfosWrapper{std::move(infoVec)};
+
+        AString errorDetailMsg;
+        ALOGV("%s: QueueLinearBlock: index=%d size=%zu ts=%" PRId64 " us flags=%x",
+                __func__, index, inputSize, ptsUs, flags);
+        err = mDecoder->queueBuffer(
+                index,
+                C2Buffer::CreateLinearBuffer(outBlock->share(0, inputSize, C2Fence{})),
+                infos,
+                nullptr,
+                &errorDetailMsg);
+        if (err != OK) {
+            ALOGE("%s: failed to queueBuffer (err %d): %s", __func__, err, errorDetailMsg.c_str());
+            return err;
+        }
+    }
+    return err;
+}
+
+status_t FrameDecoder::extractInternalUsingBlockModel() {
     mHandleOutputBufferAsyncDone = false;
     mDecoderError = false;
 
-    err = mSource->read(&mediaBuffer, &mReadOptions);
-    mReadOptions.clearSeekTo();
+    // For now, send 2 frames for all video formats as a workaround for interlaced videos.
+    // TODO: get the interlaced flag from the extractor.
+    status_t err = sendInputFramesUsingBlockModel(true /* isInterlaced */);
     if (err != OK) {
-        ALOGW("Input Error: err=%d", err);
-        if (mediaBuffer) {
-            mediaBuffer->release();
+        if (err == ERROR_END_OF_STREAM) {
+            // This can happen if the source is empty. No thumbnail can be
+            // generated in this case.
+            ALOGE("%s, end of stream reached, cannot extract thumbnail", __func__);
+        } else if (err == TIMED_OUT) {
+            ALOGE("%s failed to send buffer (err=%d)", __func__, err);
         }
         return err;
     }
 
-    size_t inputSize = mediaBuffer->range_length();
-    std::shared_ptr<C2LinearBlock> block =
-            MediaCodec::FetchLinearBlock(inputSize, {std::string{mComponentName.c_str()}});
-    if (block == NULL) {
-        ALOGE("Fatal error: FetchLinearBlock returned NULL");
-        mediaBuffer->release();
-        return NO_MEMORY;
-    }
-    C2WriteView view{block->map().get()};
-    if (view.error() != C2_OK) {
-        ALOGE("Fatal error: failed to allocate and map a block");
-        mediaBuffer->release();
-        return NO_MEMORY;
-    }
-    if (inputSize > view.capacity()) {
-        ALOGE("Fatal error: allocated block is too small "
-              "(input size %zu; block cap %u)",
-              inputSize, view.capacity());
-        mediaBuffer->release();
-        return BAD_VALUE;
-    }
-    CHECK(mediaBuffer->meta_data().findInt64(kKeyTime, &ptsUs));
-    memcpy(view.base(), (const uint8_t*)mediaBuffer->data() + mediaBuffer->range_offset(),
-           inputSize);
-    std::shared_ptr<C2Buffer> c2Buffer =
-            C2Buffer::CreateLinearBuffer(block->share(0, inputSize, C2Fence{}));
-    onInputReceived(view.base(), inputSize, mediaBuffer->meta_data(), true /* firstSample */,
-                    &flags);
-    flags |= MediaCodec::BUFFER_FLAG_EOS;
-    mediaBuffer->release();
-
-    std::vector<AccessUnitInfo> infoVec;
-    infoVec.emplace_back(flags, inputSize, ptsUs);
-    sp<BufferInfosWrapper> infos = new BufferInfosWrapper{std::move(infoVec)};
-
-    if (!mInputBufferIndexQueue.dequeue(&index, kAsyncBufferTimeOutUs)) {
-        ALOGE("No available input buffer index for async mode.");
-        return TIMED_OUT;
-    }
-
-    AString errorDetailMsg;
-    ALOGD("QueueLinearBlock: index=%d size=%zu ts=%" PRId64 " us flags=%x",
-            index, inputSize, ptsUs,flags);
-    err = mDecoder->queueBuffer(index, c2Buffer, infos, nullptr, &errorDetailMsg);
-    if (err != OK) {
-        ALOGE("failed to queueBuffer (err %d): %s", err, errorDetailMsg.c_str());
-        return err;
-    }
-
-    // wait for handleOutputBufferAsync() to finish
+    // wait for output.
     std::unique_lock _lk(mMutex);
     if (!mOutputFramePending.wait_for(
             _lk, std::chrono::microseconds(kAsyncBufferTimeOutUs),
@@ -991,31 +953,21 @@ sp<AMessage> VideoFrameDecoder::onGetFormatAndSeekOptions(
             videoFormat->setInt32("android._num-input-buffers", 1);
             videoFormat->setInt32("android._num-output-buffers", 1);
         }
-// QTI_BEGIN: 2018-04-26: Video: libstagefright: Enable optimizations for thumbnail session
-        videoFormat->setInt32("thumbnail-mode", 1);
-// QTI_END: 2018-04-26: Video: libstagefright: Enable optimizations for thumbnail session
-// QTI_BEGIN: 2020-04-16: Video: libstagefright: Correct the thumbnail extn key
-        videoFormat->setInt32("vendor.qti-ext-dec-thumbnail-mode.value", 1);
-// QTI_END: 2020-04-16: Video: libstagefright: Correct the thumbnail extn key
     }
 
-// QTI_BEGIN: 2020-07-15: Video: Revert "Revert "stagefright: route all video thumbnails to surface""
-    // force surface-mode for all thumbnails
-    if (true /*isHDR(videoFormat)*/) {
-// QTI_END: 2020-07-15: Video: Revert "Revert "stagefright: route all video thumbnails to surface""
+    if (isHDR(videoFormat)) {
         *window = initSurface();
         if (*window == NULL) {
             ALOGE("Failed to init surface control for HDR, fallback to non-hdr");
         } else {
-// QTI_BEGIN: 2020-07-15: Video: Revert "Revert "stagefright: route all video thumbnails to surface""
-            ALOGI("using surface mode");
-// QTI_END: 2020-07-15: Video: Revert "Revert "stagefright: route all video thumbnails to surface""
             videoFormat->setInt32("color-format", OMX_COLOR_FormatAndroidOpaque);
         }
     }
 
     // Set the importance for thumbnail.
-    videoFormat->setInt32(KEY_IMPORTANCE, kThumbnailImportance);
+    videoFormat->setInt32(KEY_IMPORTANCE, IMPORTANCE_THUMBNAIL);
+    // Set the priority for thumbnail (non-realtime).
+    videoFormat->setInt32(KEY_PRIORITY, kThumbnailPriority);
 
     int32_t frameRate;
     if (trackMeta()->findInt32(kKeyFrameRate, &frameRate) && frameRate > 0) {
@@ -1037,13 +989,10 @@ status_t VideoFrameDecoder::onInputReceived(uint8_t* data, size_t size, MetaData
         ALOGV("Seeking closest: targetTimeUs=%lld", (long long)mTargetTimeUs);
     }
 
-    if ((!isSeekingClosest && ((mIsAvc && IsIDR(data, size)) || (mIsHevc && IsIDR(data, size))))
-        || (mIDRSent == true)) {
+    if (!isSeekingClosest && ((mIsAvc && IsIDR(data, size)) || (mIsHevc && IsIDR(data, size)))) {
         // Only need to decode one IDR frame, unless we're seeking with CLOSEST
         // option, in which case we need to actually decode to targetTimeUs.
-// QTI_BEGIN: 2018-04-26: Video: libstagefright: Enable optimizations for thumbnail session
-        mIDRSent == false ? mIDRSent = true : *flags |= MediaCodec::BUFFER_FLAG_EOS;
-// QTI_END: 2018-04-26: Video: libstagefright: Enable optimizations for thumbnail session
+        *flags |= MediaCodec::BUFFER_FLAG_EOS;
     }
     int64_t durationUs;
     if (sampleMeta.findInt64(kKeyDuration, &durationUs)) {
@@ -1064,11 +1013,10 @@ status_t VideoFrameDecoder::onOutputReceived(
         durationUs = *mSampleDurations.begin();
         mSampleDurations.erase(mSampleDurations.begin());
     }
+    bool shouldOutput = (mTargetTimeUs < 0LL) || (timeUs >= mTargetTimeUs);
 
     // If this is not the target frame, skip color convert.
-// QTI_BEGIN: 2020-07-15: Video: stagefright: FrameDecoder: fix stall during thumbnail decoding
-    if (shouldDropOutput(timeUs)) {
-// QTI_END: 2020-07-15: Video: stagefright: FrameDecoder: fix stall during thumbnail decoding
+    if (!shouldOutput) {
         *done = false;
         return OK;
     }
@@ -1079,23 +1027,15 @@ status_t VideoFrameDecoder::onOutputReceived(
         return ERROR_MALFORMED;
     }
 
-    int32_t width, height, stride, srcFormat, slice_height;
+    int32_t width, height, stride, srcFormat;
     if (!outputFormat->findInt32("width", &width) ||
             !outputFormat->findInt32("height", &height) ||
-// QTI_BEGIN: 2020-07-16: Video: stagefright: remove slice-height as mandatory parameter
             !outputFormat->findInt32("color-format", &srcFormat)) {
-// QTI_END: 2020-07-16: Video: stagefright: remove slice-height as mandatory parameter
         ALOGE("format missing dimension or color: %s",
                 outputFormat->debugString().c_str());
         return ERROR_MALFORMED;
     }
 
-// QTI_BEGIN: 2020-07-16: Video: stagefright: remove slice-height as mandatory parameter
-    if (!outputFormat->findInt32("slice-height", &slice_height)) {
-        slice_height = height;
-    }
-
-// QTI_END: 2020-07-16: Video: stagefright: remove slice-height as mandatory parameter
     if (!outputFormat->findInt32("stride", &stride)) {
         if (mCaptureLayer == NULL) {
             ALOGE("format must have stride for byte buffer mode: %s",
@@ -1113,6 +1053,7 @@ status_t VideoFrameDecoder::onOutputReceived(
         crop_bottom = height - 1;
     }
 
+    int32_t slice_height;
     if (outputFormat->findInt32("slice-height", &slice_height) && slice_height > 0) {
         height = slice_height;
     }
@@ -1176,9 +1117,7 @@ status_t VideoFrameDecoder::onOutputReceived(
         }
         colorConverter.convert(
                 (const uint8_t *)frameData,
-// QTI_BEGIN: 2019-04-17: Video: libstagefright: Pass aligned height to color converter
-                width, slice_height, stride,
-// QTI_END: 2019-04-17: Video: libstagefright: Pass aligned height to color converter
+                width, height, stride,
                 crop_left, crop_top, crop_right, crop_bottom,
                 mFrame->getFlattenedData(),
                 mFrame->mWidth, mFrame->mHeight, mFrame->mRowBytes,
@@ -1246,55 +1185,7 @@ status_t VideoFrameDecoder::captureSurface() {
 
 ////////////////////////////////////////////////////////////////////////
 
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-struct MediaImageDecoder::ImageOutputThread : public Thread {
-    ImageOutputThread(MediaImageDecoder *mediaImageDecoder)
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-        : Thread(false /*canCallJava*/),
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-03-06: Video: media: Rename ImageDecoder class
-          mImageDecoder(mediaImageDecoder) {
-// QTI_END: 2021-03-06: Video: media: Rename ImageDecoder class
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-        ALOGD("ImageOutputThread created");
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-    }
-
-    virtual bool threadLoop() {
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-        return mImageDecoder->outputLoop();
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-    }
-
-protected:
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-    virtual ~ImageOutputThread() {
-        ALOGD("ImageOutputThread destroyed");
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-    }
-
-private:
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-03-06: Video: media: Rename ImageDecoder class
-    MediaImageDecoder *mImageDecoder;
-// QTI_END: 2021-03-06: Video: media: Rename ImageDecoder class
-
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-    DISALLOW_EVIL_CONSTRUCTORS(ImageOutputThread);
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-};
-
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-03-06: Video: media: Rename ImageDecoder class
 MediaImageDecoder::MediaImageDecoder(
-// QTI_END: 2021-03-06: Video: media: Rename ImageDecoder class
         const AString &componentName,
         const sp<MetaData> &trackMeta,
         const sp<IMediaSource> &source)
@@ -1307,37 +1198,10 @@ MediaImageDecoder::MediaImageDecoder(
       mTileWidth(0),
       mTileHeight(0),
       mTilesDecoded(0),
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-      mTargetTiles(0),
-      mThread(NULL),
-      mUseMultiThread(false) {
+      mTargetTiles(0) {
 }
 
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-03-06: Video: media: Rename ImageDecoder class
-MediaImageDecoder::~MediaImageDecoder() {
-// QTI_END: 2021-03-06: Video: media: Rename ImageDecoder class
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-    if (mThread != NULL) {
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-        {
-            ALOGI("Signalling ImageOutputThread to exit");
-            Mutexed<OutputInfo>::Locked outInfo(mOutInfo);
-            outInfo->mSignalType = EXIT;
-            outInfo->mCond.signal();
-        }
-// QTI_END: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-        mThread->requestExitAndWait();
-        mThread.clear();
-    }
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-}
-
-// QTI_BEGIN: 2021-03-06: Video: media: Rename ImageDecoder class
 sp<AMessage> MediaImageDecoder::onGetFormatAndSeekOptions(
-// QTI_END: 2021-03-06: Video: media: Rename ImageDecoder class
         int64_t frameTimeUs, int /*seekMode*/,
         MediaSource::ReadOptions *options, sp<Surface> * /*window*/) {
     sp<MetaData> overrideMeta;
@@ -1420,48 +1284,17 @@ sp<AMessage> MediaImageDecoder::onGetFormatAndSeekOptions(
     if ((mGridRows == 1) && (mGridCols == 1)) {
         videoFormat->setInt32("android._num-input-buffers", 1);
         videoFormat->setInt32("android._num-output-buffers", 1);
-// QTI_BEGIN: 2018-05-10: Video: libstagefright: fix to retrieve thumbnail for HEIF content
-        videoFormat->setInt32("thumbnail-mode", 1);
-// QTI_END: 2018-05-10: Video: libstagefright: fix to retrieve thumbnail for HEIF content
-// QTI_BEGIN: 2020-04-16: Video: libstagefright: Correct the thumbnail extn key
-        videoFormat->setInt32("vendor.qti-ext-dec-thumbnail-mode.value", 1);
-// QTI_END: 2020-04-16: Video: libstagefright: Correct the thumbnail extn key
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-    } else {
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-        ALOGD("Enable multi-thread for Heif");
-        mUseMultiThread = true;
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
     }
 
-// QTI_BEGIN: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
-    if (!isAvif(trackMeta())) {
-// QTI_END: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
-        bool isHW = mComponentName.startsWithIgnoreCase("c2.qti.");
-        auto mode = isHW ? selectHeifMode(mGridCols, mTileWidth, mTileHeight) : HeifMode::TILE;
-// QTI_BEGIN: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
-        ALOGD("Setting HEIF mode %u", mode);
-        if (mode == HeifMode::ROW) {
-            mTileWidth *= mGridCols;
-            mGridCols = 1;
-            videoFormat->setInt32("vendor.qti-ext-heif-resolution.width", mWidth);
-            videoFormat->setInt32("vendor.qti-ext-heif-resolution.height", mHeight);
-        }
-        videoFormat->setInt32("vendor.qti-ext-dec-heif-mode.value", mode);
-        mTargetTiles = mGridCols * mGridRows;
-    }
-
-// QTI_END: 2025-04-16: Video: FrameDecoder: HEIF decoding optimization
     /// Set the importance for thumbnail.
-    videoFormat->setInt32(KEY_IMPORTANCE, kThumbnailImportance);
+    videoFormat->setInt32(KEY_IMPORTANCE, IMPORTANCE_THUMBNAIL);
+    /// Set the priority for thumbnail (non-realtime).
+    videoFormat->setInt32(KEY_PRIORITY, kThumbnailPriority);
 
     return videoFormat;
 }
 
-// QTI_BEGIN: 2021-03-06: Video: media: Rename ImageDecoder class
 status_t MediaImageDecoder::onExtractRect(FrameRect *rect) {
-// QTI_END: 2021-03-06: Video: media: Rename ImageDecoder class
     // TODO:
     // This callback is for verifying whether we can decode the rect,
     // and if so, set up the internal variables for decoding.
@@ -1500,9 +1333,7 @@ status_t MediaImageDecoder::onExtractRect(FrameRect *rect) {
     return OK;
 }
 
-// QTI_BEGIN: 2021-03-06: Video: media: Rename ImageDecoder class
 status_t MediaImageDecoder::onOutputReceived(
-// QTI_END: 2021-03-06: Video: media: Rename ImageDecoder class
         uint8_t* frameData,
         sp<ABuffer> imgObj,
         const sp<AMessage> &outputFormat, int64_t /*timeUs*/, bool *done) {
@@ -1510,7 +1341,7 @@ status_t MediaImageDecoder::onOutputReceived(
         return ERROR_MALFORMED;
     }
 
-    int32_t width, height, stride, slice_height;
+    int32_t width, height, stride;
     if (outputFormat->findInt32("width", &width) == false) {
         ALOGE("MediaImageDecoder::onOutputReceived:width is missing in outputFormat");
         return ERROR_MALFORMED;
@@ -1531,13 +1362,6 @@ status_t MediaImageDecoder::onOutputReceived(
     if (COLOR_FormatYUVP010 == srcFormat) {
         bitDepth = 10;
     }
-
-    if (outputFormat->findInt32("slice-height", &slice_height) == false) {
-        ALOGE("MediaImageDecoder::onOutputReceived:slice-height is missing in outputFormat");
-        return ERROR_MALFORMED;
-// QTI_BEGIN: 2020-07-16: Video: stagefright: remove slice-height as mandatory parameter
-    }
-// QTI_END: 2020-07-16: Video: stagefright: remove slice-height as mandatory parameter
 
     if (mFrame == NULL) {
         sp<IMemory> frameMem = allocVideoFrame(
@@ -1584,6 +1408,7 @@ status_t MediaImageDecoder::onOutputReceived(
         crop_bottom = height - 1;
     }
 
+    int32_t slice_height;
     if (outputFormat->findInt32("slice-height", &slice_height) && slice_height > 0) {
         height = slice_height;
     }
@@ -1604,15 +1429,34 @@ status_t MediaImageDecoder::onOutputReceived(
         return ERROR_MALFORMED;
     }
 
-    int32_t crop_width, crop_height;
-    crop_width = crop_right - crop_left + 1;
-    crop_height = crop_bottom - crop_top + 1;
+    int32_t crop_width = crop_right - crop_left + 1;
+    int32_t crop_height = crop_bottom - crop_top + 1;
 
-    int32_t dstLeft, dstTop, dstRight, dstBottom;
-    dstLeft = mTilesDecoded % mGridCols * crop_width;
-    dstTop = mTilesDecoded / mGridCols * crop_height;
-    dstRight = dstLeft + crop_width - 1;
-    dstBottom = dstTop + crop_height - 1;
+    // Ensure codec crop dimensions are sane.
+    if (crop_width <= 0 || crop_height <= 0) {
+        ALOGE("Invalid codec crop size: %dx%d", crop_width, crop_height);
+        return ERROR_MALFORMED;
+    }
+
+    int32_t dstLeft, dstTop;
+    // Use overflow-safe multiplication for tile placement.
+    if (__builtin_mul_overflow((int32_t)(mTilesDecoded % mGridCols), crop_width, &dstLeft) ||
+        __builtin_mul_overflow((int32_t)(mTilesDecoded / mGridCols), crop_height, &dstTop)) {
+        ALOGE("Tile destination coordinates overflowed");
+        return ERROR_MALFORMED;
+    }
+
+    if (dstLeft >= mWidth || dstTop >= mHeight) {
+        // Tile lies entirely outside the output image — codec crop disagrees
+        // with grid metadata. Skip it.
+        ALOGW("HEIF grid tile %d (left=%d, top=%d) outside image (w=%d, h=%d)",
+              mTilesDecoded, dstLeft, dstTop, mWidth, mHeight);
+        *done = (++mTilesDecoded >= mTargetTiles);
+        return OK;
+    }
+
+    int32_t dstRight = dstLeft + crop_width - 1;
+    int32_t dstBottom = dstTop + crop_height - 1;
 
     // apply crop on bottom-right
     // TODO: need to move this into the color converter itself.
@@ -1643,406 +1487,4 @@ status_t MediaImageDecoder::onOutputReceived(
     return ERROR_UNSUPPORTED;
 }
 
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-bool MediaImageDecoder::outputLoop() {
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-    status_t err = OK;
-    size_t index;
-    int64_t ptsUs = 0LL;
-    uint32_t flags = 0;
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-    constexpr nsecs_t kConditionTimeoutNs = nsecs_t(100) * 1000 * 1000;  // 100ms
-
-// QTI_END: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-    mOutInfo.lock()->mThrStarted = true;
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-    do {
-        if (err == OK){
-            Mutexed<OutputInfo>::Locked outInfo(mOutInfo);
-            if (outInfo->mSignalType == NONE) {
-                err = outInfo.waitForConditionRelative(outInfo->mCond, kConditionTimeoutNs);
-            }
-        }
-
-        if (err == OK) {
-            // Check the signal type
-            if (mOutInfo.lock()->mSignalType == EXIT) {
-                ALOGI("Exiting the ImageOutputThread");
-                return 0;
-            } else if(mOutInfo.lock()->mSignalType == EXECUTE) {
-                ALOGI("ImageOutputThread execution signalled ");
-                mOutInfo.lock()->mSignalType = NONE;
-                break;
-            }
-        } else if(err == -ETIMEDOUT) {
-            err = OK;
-            usleep(10 * 1000); // 10ms sleep
-        } else {
-            ALOGI("Error %d from waitForConditionRelative. Exiting thread!", err);
-            return err;
-        }
-    } while(1);
-// QTI_END: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-
-// QTI_BEGIN: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-    bool done = mOutInfo.lock()->mDone;
-// QTI_END: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-    while (err == OK && !done) {
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-        if (mOutInfo.lock()->mSignalType == EXIT) {
-            ALOGI("Exiting the ImageOutputThread");
-// QTI_END: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-            return 0;
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-        }
-
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-        size_t offset, size;
-        // wait for a decoded buffer
-        err = mDecoder->dequeueOutputBuffer(
-                &index,
-                &offset,
-                &size,
-                &ptsUs,
-                &flags,
-                kBufferTimeOutUs);
-        if (err == INFO_FORMAT_CHANGED) {
-            ALOGV("Received format change");
-            err = mDecoder->getOutputFormat(&mOutputFormat);
-        } else if (err == INFO_OUTPUT_BUFFERS_CHANGED) {
-            ALOGV("Output buffers changed");
-            err = OK;
-        } else {
-            if (err == -EAGAIN && --mOutInfo.lock()->mRetriesLeft > 0) {
-                ALOGV("Timed-out waiting for output.. retries left = %zu",
-                    mOutInfo.lock()->mRetriesLeft);
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-                err = OK;
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-            } else if (err == OK) {
-                // If we're seeking with CLOSEST option and obtained a valid targetTimeUs
-                // from the extractor, decode to the specified frame. Otherwise we're done.
-                ALOGV("Received an output buffer, timeUs=%lld", (long long)ptsUs);
-                sp<MediaCodecBuffer> videoFrameBuffer;
-                err = mDecoder->getOutputBuffer(index, &videoFrameBuffer);
-                if (err != OK) {
-                    ALOGE("failed to get output buffer %zu", index);
-                    break;
-                }
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-                uint8_t* frameData = videoFrameBuffer->data();
-                sp<ABuffer> imageData;
-                videoFrameBuffer->meta()->findBuffer("image-data", &imageData);
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-                if (mSurface != nullptr) {
-                    if (!shouldDropOutput(ptsUs)) {
-                        mDecoder->renderOutputBufferAndRelease(index);
-                    } else {
-                        mDecoder->releaseOutputBuffer(index);
-                    }
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-                    err = onOutputReceived(frameData, imageData, mOutputFormat, ptsUs, &done);
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-                } else {
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-                    err = onOutputReceived(frameData, imageData, mOutputFormat, ptsUs, &done);
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-                    mDecoder->releaseOutputBuffer(index);
-                }
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-            } else {
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-                ALOGW("Received error %d (%s) instead of output", err, asString(err));
-                done = true;
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-            }
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-            if(done) {
-                mOutInfo.lock()->mDone = done;
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-            }
-        }
-    }
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-    mOutInfo.lock()->mErrorCode = err;
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-    return done;
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-}
-
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-03-06: Video: media: Rename ImageDecoder class
-status_t MediaImageDecoder::extractInternal() {
-// QTI_END: 2021-03-06: Video: media: Rename ImageDecoder class
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-    status_t err = OK;
-    bool done = false;
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-    bool outThreadRunning = false;
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-    {
-        Mutexed<OutputInfo>::Locked outInfo(mOutInfo);
-        outInfo->mRetriesLeft = kRetryCount;
-        outInfo->mErrorCode = OK;
-        outInfo->mDone = false;
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-        outInfo->mSignalType = NONE;
-// QTI_END: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-    }
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-
-    if (mUseMultiThread && mThread == NULL) {
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-        mThread = new ImageOutputThread(this);
-        err = mThread->run("ImageDecoderOutput");
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-        if (err != OK) {
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-            ALOGE("Failed to create MediaImageDecoder output thread");
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-            mThread.clear();
-            return err;
-        }
-    }
-
-    do {
-        size_t index;
-        int64_t ptsUs = 0LL;
-        uint32_t flags = 0;
-
-        // Queue as many inputs as we possibly can, then block on dequeuing
-        // outputs. After getting each output, come back and queue the inputs
-        // again to keep the decoder busy.
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-        while (mHaveMoreInputs) {
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-            err = mDecoder->dequeueInputBuffer(&index, 0);
-            if (err != OK) {
-                ALOGV("Timed out waiting for input");
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-                if (mOutInfo.lock()->mRetriesLeft) {
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-                    err = OK;
-                }
-                break;
-            }
-            sp<MediaCodecBuffer> codecBuffer;
-            err = mDecoder->getInputBuffer(index, &codecBuffer);
-            if (err != OK) {
-                ALOGE("failed to get input buffer %zu", index);
-                break;
-            }
-
-            MediaBufferBase *mediaBuffer = NULL;
-
-            err = mSource->read(&mediaBuffer, &mReadOptions);
-            mReadOptions.clearSeekTo();
-            if (err != OK) {
-                mHaveMoreInputs = false;
-                if (!mFirstSample && err == ERROR_END_OF_STREAM) {
-                    (void)mDecoder->queueInputBuffer(
-                            index, 0, 0, 0, MediaCodec::BUFFER_FLAG_EOS);
-                    err = OK;
-                    flags |= MediaCodec::BUFFER_FLAG_EOS;
-                } else {
-                    ALOGW("Input Error: err=%d", err);
-                }
-                break;
-            }
-
-            if (mediaBuffer->range_length() > codecBuffer->capacity()) {
-                ALOGE("buffer size (%zu) too large for codec input size (%zu)",
-                        mediaBuffer->range_length(), codecBuffer->capacity());
-                mHaveMoreInputs = false;
-                err = BAD_VALUE;
-            } else {
-                codecBuffer->setRange(0, mediaBuffer->range_length());
-
-                CHECK(mediaBuffer->meta_data().findInt64(kKeyTime, &ptsUs));
-                memcpy(codecBuffer->data(),
-                        (const uint8_t*)mediaBuffer->data() + mediaBuffer->range_offset(),
-                        mediaBuffer->range_length());
-                mFirstSample = false;
-            }
-
-            mediaBuffer->release();
-
-            if (mHaveMoreInputs) {
-                ALOGV("QueueInput: size=%zu ts=%" PRId64 " us flags=%x",
-                        codecBuffer->size(), ptsUs, flags);
-
-                err = mDecoder->queueInputBuffer(
-                        index,
-                        codecBuffer->offset(),
-                        codecBuffer->size(),
-                        ptsUs,
-                        flags);
-
-                if (flags & MediaCodec::BUFFER_FLAG_EOS) {
-                    mHaveMoreInputs = false;
-                }
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-
-                // Signal output thread after queueing at least 1 input
-                if (mUseMultiThread && !outThreadRunning && mOutInfo.lock()->mThrStarted) {
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-                    ALOGI("Signaling ImageOutputThread to start executing");
-                    Mutexed<OutputInfo>::Locked outInfo(mOutInfo);
-                    outInfo->mSignalType = EXECUTE;
-                    outInfo->mCond.signal();
-// QTI_END: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-                    outThreadRunning = true;
-                }
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-            }
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2023-06-20: Video: libstagefright: Stop processing inputs once output dequeuing is done
-
-            // If output thread has completed processing, stop processing inputs
-            if (mUseMultiThread && mOutInfo.lock()->mDone)
-                break;
-// QTI_END: 2023-06-20: Video: libstagefright: Stop processing inputs once output dequeuing is done
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-        }
-
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-        // If output thread is still not running, signal it now.
-        if (mUseMultiThread && !outThreadRunning && mOutInfo.lock()->mThrStarted) {
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-            ALOGI("ImageOutputThread is not executing. Signaling now");
-            Mutexed<OutputInfo>::Locked outInfo(mOutInfo);
-            outInfo->mSignalType = EXECUTE;
-            outInfo->mCond.signal();
-// QTI_END: 2021-10-06: Video: libstagefright: Fix a corner case during HEIF decode
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-            outThreadRunning = true;
-        }
-
-        while (!mUseMultiThread && err == OK) {
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-            size_t offset, size;
-            // wait for a decoded buffer
-            err = mDecoder->dequeueOutputBuffer(
-                    &index,
-                    &offset,
-                    &size,
-                    &ptsUs,
-                    &flags,
-                    kBufferTimeOutUs);
-
-            if (err == INFO_FORMAT_CHANGED) {
-                ALOGV("Received format change");
-                err = mDecoder->getOutputFormat(&mOutputFormat);
-            } else if (err == INFO_OUTPUT_BUFFERS_CHANGED) {
-                ALOGV("Output buffers changed");
-                err = OK;
-            } else {
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-                if (err == -EAGAIN && --mOutInfo.lock()->mRetriesLeft > 0) {
-                    ALOGV("Timed-out waiting for output.. retries left = %zu",
-                        mOutInfo.lock()->mRetriesLeft);
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-                    err = OK;
-                } else if (err == OK) {
-                    // If we're seeking with CLOSEST option and obtained a valid targetTimeUs
-                    // from the extractor, decode to the specified frame. Otherwise we're done.
-                    ALOGV("Received an output buffer, timeUs=%lld", (long long)ptsUs);
-                    sp<MediaCodecBuffer> videoFrameBuffer;
-                    err = mDecoder->getOutputBuffer(index, &videoFrameBuffer);
-                    if (err != OK) {
-                        ALOGE("failed to get output buffer %zu", index);
-                        break;
-                    }
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-                    uint8_t* frameData = videoFrameBuffer->data();
-                    sp<ABuffer> imageData;
-                    videoFrameBuffer->meta()->findBuffer("image-data", &imageData);
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-                    if (mSurface != nullptr) {
-                        if (!shouldDropOutput(ptsUs)) {
-                            mDecoder->renderOutputBufferAndRelease(index);
-                        } else {
-                            mDecoder->releaseOutputBuffer(index);
-                        }
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-                        err = onOutputReceived(frameData, imageData, mOutputFormat, ptsUs, &done);
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-                    } else {
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-                        err = onOutputReceived(frameData, imageData, mOutputFormat, ptsUs, &done);
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-                        mDecoder->releaseOutputBuffer(index);
-                    }
-                } else {
-                    ALOGW("Received error %d (%s) instead of output", err, asString(err));
-                    done = true;
-                }
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-                if(done) {
-                    mOutInfo.lock()->mDone = done;
-                }
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-                break;
-            }
-        }
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-// QTI_BEGIN: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-        err |= mOutInfo.lock()->mErrorCode;
-    } while (err == OK && !mOutInfo.lock()->mDone);
-// QTI_END: 2021-10-06: Video: Revert "Revert "Stagefright: Restructure HEIF decode multi-threading""
-// QTI_BEGIN: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
-
-    if (err != OK) {
-        ALOGE("failed to get video frame (err %d)", err);
-    }
-
-    return err;
-}
-
-// QTI_END: 2020-10-16: Video: stagefright: FrameDecoder: use 2 threads for heif decoder
 }  // namespace android

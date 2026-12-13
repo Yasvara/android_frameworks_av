@@ -19,7 +19,6 @@
 #include "SessionConfigurationUtils.h"
 #include <android/data_space.h>
 #include <camera/StringUtils.h>
-#include <gui/Flags.h>  // remove with WB_LIBCAMERASERVICE_WITH_DEPENDENCIES
 #include <ui/PublicFormat.h>
 #include "../CameraService.h"
 #include "../api2/DepthCompositeStream.h"
@@ -164,9 +163,7 @@ int64_t euclidDistSquare(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
 bool roundBufferDimensionNearest(int32_t width, int32_t height,
         int32_t format, android_dataspace dataSpace,
         const CameraMetadata& info, bool maxResolution, /*out*/int32_t* outWidth,
-// QTI_BEGIN: 2021-06-24: Camera: Master callback mode support for MCX raw
-        /*out*/int32_t* outHeight, bool isPriviledgedClient) {
-// QTI_END: 2021-06-24: Camera: Master callback mode support for MCX raw
+        /*out*/int32_t* outHeight) {
     const int32_t depthSizesTag =
             getAppropriateModeTag(ANDROID_DEPTH_AVAILABLE_DEPTH_STREAM_CONFIGURATIONS,
                     maxResolution);
@@ -217,44 +214,6 @@ bool roundBufferDimensionNearest(int32_t width, int32_t height,
         }
     }
 
-// QTI_BEGIN: 2021-06-24: Camera: Master callback mode support for MCX raw
-    if (isPriviledgedClient == true && bestWidth == -1 &&
-        (format == HAL_PIXEL_FORMAT_RAW10 || format == HAL_PIXEL_FORMAT_RAW12 ||
-         format == HAL_PIXEL_FORMAT_RAW16 || format == HAL_PIXEL_FORMAT_RAW_OPAQUE)) {
-        bool isLogicalCamera = false;
-        auto entry = info.find(ANDROID_REQUEST_AVAILABLE_CAPABILITIES);
-        for (size_t i = 0; i < entry.count; ++i) {
-            uint8_t capability = entry.data.u8[i];
-            if (capability == ANDROID_REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA ||
-                    capability == ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW) {
-                isLogicalCamera = true;
-                break;
-            }
-        }
-
-        if (isLogicalCamera == true) {
-            bestWidth = width;
-            bestHeight = height;
-        }
-    }
-
-// QTI_END: 2021-06-24: Camera: Master callback mode support for MCX raw
-// QTI_BEGIN: 2021-11-15: Camera: Avoid roundBufferDimensionsNearest for AIDE2 YUV streams
-    // Avoid roundBufferDimensionsNearest for privileged client YUV streams to meet the AIDE2
-    // requirement. AIDE2 is vendor enhanced feature which requires special resolutions and
-    // those are not populated in static capabilities.
-    if (isPriviledgedClient == true &&
-            (format == HAL_PIXEL_FORMAT_YCbCr_420_888 || format == HAL_PIXEL_FORMAT_BLOB ||
-             format == HAL_PIXEL_FORMAT_Y8)) {
-        ALOGI("Bypass roundBufferDimensionNearest for privilegedClient YUV streams "
-              "width %d height %d",
-              width, height);
-
-        bestWidth  = width;
-        bestHeight = height;
-    }
-
-// QTI_END: 2021-11-15: Camera: Avoid roundBufferDimensionsNearest for AIDE2 YUV streams
     if (bestWidth == -1) {
         // Return false if no configurations for this format were listed
         ALOGE("%s: No configurations for format %d width %d, height %d, maxResolution ? %s",
@@ -287,11 +246,6 @@ bool is10bitCompatibleFormat(int32_t format, android_dataspace_t dataSpace) {
             } else if (dataSpace == static_cast<android_dataspace_t>(
                         ::aidl::android::hardware::graphics::common::Dataspace::HEIF_ULTRAHDR)) {
                 return true;
-// QTI_BEGIN: 2025-03-20: Camera: Enable P010 with HLG10 for HEIC format
-            } else if (dataSpace == static_cast<android_dataspace_t>(
-                        ::aidl::android::hardware::graphics::common::Dataspace::HEIF)) {
-                return true;
-// QTI_END: 2025-03-20: Camera: Enable P010 with HLG10 for HEIC format
             }
 
             return false;
@@ -537,19 +491,14 @@ bool isStreamUseCaseSupported(int64_t streamUseCase,
 binder::Status createConfiguredSurface(
         OutputStreamInfo& streamInfo, bool isStreamInfoValid,
         const OutputConfiguration &outputConfiguration,
-        sp<Surface> &out_surface, const sp<SurfaceType>& surface,
+        sp<Surface> &out_surface, const sp<Surface>& surface,
         const std::string &logicalCameraId, const CameraMetadata &deviceInfo,
         const CameraMetadata &physicalCameraMetadata,
         const std::vector<int32_t> &sensorPixelModesUsed, int64_t dynamicRangeProfile,
-        int64_t streamUseCase,
-        int timestampBase,
-        int mirrorMode,
-        int32_t colorSpace,
-        bool respectSurfaceSize,
-        int32_t multiResMode,
-        bool isPriviledgedClient) {
+        int64_t streamUseCase, int timestampBase, int mirrorMode,
+        int32_t colorSpace, bool respectSurfaceSize, int32_t multiResMode) {
     // bufferProducer must be non-null
-    if ( flagtools::isSurfaceTypeValid(surface) == false ) {
+    if ( surface == nullptr ) {
         std::string msg = fmt::sprintf("Camera %s: Surface is NULL", logicalCameraId.c_str());
         ALOGW("%s: %s", __FUNCTION__, msg.c_str());
         return STATUS_ERROR(CameraService::ERROR_ILLEGAL_ARGUMENT, msg.c_str());
@@ -566,7 +515,7 @@ binder::Status createConfiguredSurface(
         ALOGE("%s: %s", __FUNCTION__, msg.c_str());
         return STATUS_ERROR(CameraService::ERROR_INVALID_OPERATION, msg.c_str());
     }
-    if (consumerUsage & GraphicBuffer::USAGE_HW_TEXTURE) {
+    if (isComposerOrTextureView(consumerUsage)) {
         ALOGV("%s: Camera %s with consumer usage flag: %" PRIu64 ": Forcing asynchronous mode for"
                 "stream", __FUNCTION__, logicalCameraId.c_str(), consumerUsage);
         useAsync = true;
@@ -577,12 +526,10 @@ binder::Status createConfiguredSurface(
     uint64_t allowedFlags = GraphicBuffer::USAGE_SW_READ_MASK |
                            GraphicBuffer::USAGE_HW_TEXTURE |
                            GraphicBuffer::USAGE_HW_COMPOSER;
-// QTI_BEGIN: 2021-06-24: Camera: Master callback mode support for MCX raw
     bool flexibleConsumer = (consumerUsage & disallowedFlags) == 0 &&
-// QTI_END: 2021-06-24: Camera: Master callback mode support for MCX raw
             (consumerUsage & allowedFlags) != 0;
 
-    out_surface = new Surface(flagtools::surfaceTypeToIGBP(surface), useAsync);
+    out_surface = Surface::create(surface->getIGraphicBufferProducer(), useAsync);
 
     ANativeWindow *anw = out_surface.get();
 
@@ -627,23 +574,18 @@ binder::Status createConfiguredSurface(
         return STATUS_ERROR(CameraService::ERROR_ILLEGAL_ARGUMENT, msg.c_str());
     }
     bool foundInMaxRes = false;
-    // If only max resolution sensor pixel mode was inferred to be used.
-    if ((overriddenSensorPixelModes.size() == 1) &&
-            overriddenSensorPixelModes.find(ANDROID_SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION) !=
+    if (overriddenSensorPixelModes.find(ANDROID_SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION) !=
             overriddenSensorPixelModes.end()) {
-        // we use the max resolution stream configuration map
+        // we can use the default stream configuration map
         foundInMaxRes = true;
     }
-
     // Round dimensions to the nearest dimensions available for this format.
     // Only do the rounding if the client doesn't ask to respect the surface
     // size.
     if (flexibleConsumer && isPublicFormat(format) && !respectSurfaceSize &&
             !SessionConfigurationUtils::roundBufferDimensionNearest(width, height,
             format, dataSpace, physicalCameraMetadata, foundInMaxRes, /*out*/&width,
-// QTI_BEGIN: 2021-06-24: Camera: Master callback mode support for MCX raw
-            /*out*/&height, isPriviledgedClient)) {
-// QTI_END: 2021-06-24: Camera: Master callback mode support for MCX raw
+            /*out*/&height)) {
         std::string msg = fmt::sprintf("Camera %s: No supported stream configurations with "
                 "format %#x defined, failed to create output stream",
                 logicalCameraId.c_str(), format);
@@ -698,11 +640,9 @@ binder::Status createConfiguredSurface(
         return STATUS_ERROR(CameraService::ERROR_ILLEGAL_ARGUMENT, msg.c_str());
     }
 
-    if (flags::multi_resolution_concurrent_readers()) {
-        binder::Status res = checkMultiResMode(format, multiResMode, deviceInfo);
-        if (!res.isOk()) {
-            return res;
-        }
+    binder::Status res = checkMultiResMode(format, multiResMode, deviceInfo);
+    if (!res.isOk()) {
+        return res;
     }
 
     if (!isStreamInfoValid) {
@@ -928,7 +868,7 @@ binder::Status convertToHALStreamCombination(
     }
 
     for (const auto &it : outputConfigs) {
-        const std::vector<ParcelableSurfaceType>& surfaces = it.getSurfaces();
+        const std::vector<view::Surface>& surfaces = it.getSurfaces();
         bool deferredConsumer = it.isDeferred();
         bool isConfigurationComplete = it.isComplete();
         const std::string &physicalCameraId = it.getPhysicalCameraId();
@@ -1024,7 +964,7 @@ binder::Status convertToHALStreamCombination(
             int mirrorMode = it.getMirrorMode(surface_type);
             sp<Surface> surface;
             res = createConfiguredSurface(streamInfo, isStreamInfoValid, it, surface,
-                                    flagtools::convertParcelableSurfaceTypeToSurface(surface_type),
+                                    surface_type.toSurface(),
                                     logicalCameraId,  deviceInfo, metadataChosen,
                                     sensorPixelModesUsed, dynamicRangeProfile, streamUseCase,
                                     timestampBase, mirrorMode, colorSpace,

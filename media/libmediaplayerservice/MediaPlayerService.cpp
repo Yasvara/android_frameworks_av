@@ -17,15 +17,10 @@
 
 // Proxy for media player implementations
 
-// QTI_BEGIN: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 //#define LOG_NDEBUG 0
-// QTI_END: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 #define LOG_TAG "MediaPlayerService"
 #include <utils/Log.h>
 
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-#include <inttypes.h>
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
 #include <chrono>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -398,10 +393,6 @@ static void dumpCodecDetails(int fd, const sp<IMediaCodecList> &codecList, bool 
                             ? asString_AV1Profile(pl.mProfile) :
                         mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_DOLBY_VISION)
                             ? asString_DolbyVisionProfile(pl.mProfile) :
-                        mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_MVHEVC)
-                            ? asString_HEVCProfile(pl.mProfile) :
-                        mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_APV)
-                            ? asString_APVProfile(pl.mProfile)  :
                         mediaType.equalsIgnoreCase(MIMETYPE_AUDIO_AC4)
                             ? asString_AC4Profile(pl.mProfile) : "??";
                     const char *niceLevel =
@@ -421,10 +412,6 @@ static void dumpCodecDetails(int fd, const sp<IMediaCodecList> &codecList, bool 
                             ? asString_VP9Level(pl.mLevel) :
                         mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_AV1)
                             ? asString_AV1Level(pl.mLevel) :
-                        mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_MVHEVC)
-                            ? asString_HEVCTierLevel(pl.mLevel) :
-                        mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_APV)
-                            ? asString_APVBandLevel(pl.mLevel) :
                         mediaType.equalsIgnoreCase(MIMETYPE_VIDEO_DOLBY_VISION)
                             ? asString_DolbyVisionLevel(pl.mLevel) :
                         mediaType.equalsIgnoreCase(MIMETYPE_AUDIO_AC4)
@@ -797,6 +784,10 @@ MediaPlayerService::Client::Client(
     mAudioSessionId = audioSessionId;
     mRetransmitEndpointValid = false;
     mAudioAttributes = NULL;
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+    // A surface ID of 0 indicates that no surface is currently connected.
+    mConnectedWindowSurfaceID = 0;
+#endif
     mListener = new Listener(this);
 
 #if CALLBACK_ANTAGONIZER
@@ -1062,9 +1053,8 @@ status_t MediaPlayerService::Client::setDataSource(
 
 status_t MediaPlayerService::Client::setDataSource(int fd, int64_t offset, int64_t length)
 {
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-    ALOGV("setDataSource fd=%d, offset=%" PRId64 ", length=%" PRId64 "", fd, offset, length);
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
+    ALOGV("setDataSource fd=%d (%s), offset=%lld, length=%lld",
+            fd, nameForFd(fd).c_str(), (long long) offset, (long long) length);
     struct stat sb;
     int ret = fstat(fd, &sb);
     if (ret != 0) {
@@ -1072,15 +1062,11 @@ status_t MediaPlayerService::Client::setDataSource(int fd, int64_t offset, int64
         return UNKNOWN_ERROR;
     }
 
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-    ALOGV("st_dev  = %" PRIu64 "", static_cast<uint64_t>(sb.st_dev));
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
+    ALOGV("st_dev  = %llu", static_cast<unsigned long long>(sb.st_dev));
     ALOGV("st_mode = %u", sb.st_mode);
     ALOGV("st_uid  = %lu", static_cast<unsigned long>(sb.st_uid));
     ALOGV("st_gid  = %lu", static_cast<unsigned long>(sb.st_gid));
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-    ALOGV("st_size = %" PRId64 "", sb.st_size);
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
+    ALOGV("st_size = %llu", static_cast<unsigned long long>(sb.st_size));
 
     if (offset >= sb.st_size) {
         ALOGE("offset error");
@@ -1088,9 +1074,7 @@ status_t MediaPlayerService::Client::setDataSource(int fd, int64_t offset, int64
     }
     if (offset + length > sb.st_size) {
         length = sb.st_size - offset;
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-        ALOGV("calculated length = %" PRId64 "\n", length);
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
+        ALOGV("calculated length = %lld", (long long)length);
     }
 
     player_type playerType = MediaPlayerFactory::getPlayerType(this,
@@ -1162,13 +1146,15 @@ status_t MediaPlayerService::Client::setVideoSurfaceTexture(const sp<MediaSurfac
     if (p == 0) return UNKNOWN_ERROR;
     status_t err;
 
-    // TODO: confirm we can use Surface Unique ID as an identifier here.
 #if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
     uint64_t id = 0;
-    err = surface->getUniqueId(&id);
-    if(err != OK) {
-        ALOGE("setVideoSurfaceTexture could not get surface(%p) unique ID: %d", surface.get(), err);
-        return err;
+    if (surface != nullptr) {
+        err = surface->getUniqueId(&id);
+        if (err != OK) {
+            ALOGE("setVideoSurfaceTexture could not get surface(%p) unique ID: %d", surface.get(),
+                  err);
+            return err;
+        }
     }
     if (mConnectedWindowSurfaceID == id) {
         return OK;
@@ -2008,13 +1994,7 @@ int64_t MediaPlayerService::AudioOutput::getPlayedOutDurationUs(int64_t nowUs) c
         //        numFramesPlayed, (long long)numFramesPlayedAtUs);
     } else {                         // case 3: transitory at new track or audio fast tracks.
         res = mTrack->getPosition(&numFramesPlayed);
-// QTI_BEGIN: 2018-03-22: Audio: add support for error handling of dsp SSR
-        if (res != OK) {
-            // return with invalid duration to indicate playback position should
-            // be queried from MediaClock using system clock
-            return -1;
-        }
-// QTI_END: 2018-03-22: Audio: add support for error handling of dsp SSR
+        CHECK_EQ(res, (status_t)OK);
         numFramesPlayedAtUs = nowUs;
         numFramesPlayedAtUs += 1000LL * mTrack->latency() / 2; /* XXX */
         //ALOGD("getPosition: %u %lld", numFramesPlayed, (long long)numFramesPlayedAtUs);
@@ -2562,11 +2542,6 @@ void MediaPlayerService::AudioOutput::close()
     ALOGV("close");
     sp<AudioTrack> track;
     {
-// QTI_BEGIN: 2022-02-17: Audio: libmediaplayerservice: Explicitly force callbacks to stop running
-        if (mTrack != 0) {
-            mTrack->stopAndJoinCallbacks();
-        }
-// QTI_END: 2022-02-17: Audio: libmediaplayerservice: Explicitly force callbacks to stop running
         Mutex::Autolock lock(mLock);
         track = mTrack;
     }

@@ -421,20 +421,7 @@ void CameraManagerGlobal::getCameraIdList(const DeviceContext& context,
             continue;
         }
 
-// QTI_BEGIN: 2025-03-20: Camera: Filtering out other than [0, 1] cameras in NDK Cameras.
-        // HAL populate only [0, 1] as public cameras, but mDeviceStatusMap has all cameraIds
-        // which includes physical cameras exposed as logical cameras
-        // this cause mismatch between cameraList from CameraManger.
-        bool is_number = !key.cameraId.empty() && std::find_if(key.cameraId.begin(),
-                            key.cameraId.end(), [](unsigned char c) { return !std::isdigit(c); }) == key.cameraId.end();
-        if (is_number == true) {
-            if (atoi(key.cameraId.c_str()) < 2) {
-                cameraIds->push_back(key.cameraId);
-            }
-        } else {
-          cameraIds->push_back(key.cameraId);
-        }
-// QTI_END: 2025-03-20: Camera: Filtering out other than [0, 1] cameras in NDK Cameras.
+        cameraIds->push_back(key.cameraId);
     }
 }
 
@@ -577,6 +564,18 @@ binder::Status CameraManagerGlobal::CameraServiceListener::onStatusChanged(
     }
     ALOGE_IF(cm == nullptr,
              "Cannot deliver physical camera status change. Global camera manager died");
+    return binder::Status::ok();
+}
+
+binder::Status CameraManagerGlobal::CameraServiceListener::onStatusChangedBatched(
+        [[maybe_unused]] const std::vector<hardware::CameraStatus>& cameraStatuses,
+        [[maybe_unused]] const std::vector<hardware::TorchStatus>& torchStatuses) {
+    sp<CameraManagerGlobal> cm = mCameraManager.promote();
+    if (cm != nullptr) {
+        cm->onStatusChangedBatched(cameraStatuses, torchStatuses);
+    }
+    ALOGE_IF(cm == nullptr,
+             "Cannot deliver onStatusChangedBatched callback. Global camera manager died");
     return binder::Status::ok();
 }
 
@@ -737,6 +736,64 @@ bool CameraManagerGlobal::Status::removeUnavailablePhysicalId(
 std::set<std::string> CameraManagerGlobal::Status::getUnavailablePhysicalIds() {
     std::lock_guard<std::mutex> lock(mLock);
     return unavailablePhysicalIds;
+}
+
+void CameraManagerGlobal::onStatusChangedBatched(
+        [[maybe_unused]] const std::vector<hardware::CameraStatus>& cameraStatuses,
+        [[maybe_unused]] const std::vector<hardware::TorchStatus>& torchStatuses) {
+    Mutex::Autolock _l(mLock);
+    onStatusChangedBatchedLocked(cameraStatuses, torchStatuses);
+}
+
+void CameraManagerGlobal::onStatusChangedBatchedLocked(
+        const std::vector<hardware::CameraStatus>& cameraStatuses,
+        [[maybe_unused]] const std::vector<hardware::TorchStatus>& torchStatuses) {
+    for (auto& [key, status] : mDeviceStatusMap) {
+        bool keyFound = false;
+        for (auto& c : cameraStatuses) {
+            if (key.cameraId == c.cameraId && key.deviceId == c.deviceId) {
+                keyFound = true;
+                break;
+            }
+        }
+        if (!keyFound) {
+            onStatusChangedLocked(CameraServiceListener::STATUS_NOT_PRESENT, key.deviceId,
+                key.cameraId);
+        }
+    }
+
+    for (auto& c : cameraStatuses) {
+        DeviceStatusMapKey key{.deviceId = c.deviceId, .cameraId = c.cameraId};
+
+        // Get old unavailable physical IDs
+        std::set<std::string> formerUnavailablePhysicalDevices;
+        auto it = mDeviceStatusMap.find(key);
+        if (it != mDeviceStatusMap.end()) {
+            formerUnavailablePhysicalDevices = it->second.getUnavailablePhysicalIds();
+        }
+
+        // Update camera status
+        onStatusChangedLocked(c.status, c.deviceId, c.cameraId);
+
+        // Update physical camera unavailable cameras
+        std::set<std::string> currentUnavailablePhysicalDevices(
+                c.unavailablePhysicalIds.begin(), c.unavailablePhysicalIds.end());
+
+        for (const auto& formerUnavailablePhysicalCamera : formerUnavailablePhysicalDevices) {
+            if (currentUnavailablePhysicalDevices.find(formerUnavailablePhysicalCamera) ==
+                    currentUnavailablePhysicalDevices.end()) {
+                onStatusChangedLocked(hardware::ICameraServiceListener::STATUS_PRESENT,
+                        c.deviceId, c.cameraId, formerUnavailablePhysicalCamera);
+            }
+        }
+        for (const auto& unavailablePhysicalCamera : currentUnavailablePhysicalDevices) {
+            if (formerUnavailablePhysicalDevices.find(unavailablePhysicalCamera) ==
+                    formerUnavailablePhysicalDevices.end()) {
+                onStatusChangedLocked(hardware::ICameraServiceListener::STATUS_NOT_PRESENT,
+                        c.deviceId, c.cameraId, unavailablePhysicalCamera);
+            }
+        }
+    }
 }
 
 } // namespace acam

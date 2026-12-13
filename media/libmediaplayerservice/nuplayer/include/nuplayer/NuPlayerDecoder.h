@@ -21,15 +21,9 @@
 
 #include "NuPlayerDecoderBase.h"
 
-#include <thread>
-#include <mutex>
-#include <atomic>
-
 namespace android {
 
 class MediaCodecBuffer;
-class DisplayEventReceiver;
-class Looper;
 
 struct NuPlayer::Decoder : public DecoderBase {
     Decoder(const sp<AMessage> &notify,
@@ -60,6 +54,7 @@ protected:
     virtual void onShutdown(bool notifyComplete);
     virtual bool doRequestBuffers();
 
+private:
     enum {
         kWhatCodecNotify         = 'cdcN',
         kWhatRenderBuffer        = 'rndr',
@@ -118,16 +113,6 @@ protected:
     bool mResumePending;
     AString mComponentName;
 
-    float mVideoRenderFps;
-
-    // Simplified VSync infrastructure (disabled by default)
-    std::atomic<bool> mVsyncModeEnabled{false};
-    std::unique_ptr<DisplayEventReceiver> mVsyncReceiver;
-    sp<Looper> mVsyncLooper;
-    std::thread mVsyncThread;
-    // Mutex to protect mRenderer (read by VSync thread, written by decoder looper)
-    std::mutex mVsyncMutex;
-
     void handleError(int32_t err);
     bool handleAnInputBuffer(size_t index);
     bool handleAnOutputBuffer(
@@ -136,7 +121,7 @@ protected:
             size_t size,
             int64_t timeUs,
             int32_t flags);
-    virtual void handleOutputFormatChange(const sp<AMessage> &format);
+    void handleOutputFormatChange(const sp<AMessage> &format);
 
     void releaseAndResetMediaBuffers();
     void requestCodecNotification();
@@ -157,13 +142,6 @@ protected:
 
     void onReleaseCrypto(const sp<AMessage>& msg);
 
-    // VSync-Exclusive Buffer Processing Methods
-    bool shouldEnableVsyncForVideo(const AString& mime, int32_t width, int32_t height, int32_t frameRate);
-    void initializeVsyncCallbacks();
-    void teardownVsyncCallbacks();
-    void vsyncThreadLoop();
-    static int VsyncCallback(int fd, int events, void* data);
-    void processVsyncEvents();
     DISALLOW_EVIL_CONSTRUCTORS(Decoder);
 };
 

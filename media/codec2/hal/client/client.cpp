@@ -73,16 +73,18 @@
 #include <codec2/hidl/1.0/types.h>
 #include <codec2/hidl/1.1/types.h>
 #include <codec2/hidl/1.2/types.h>
+#include <C2LinearBufferMapperRegistry.h>
 #include <codec2/hidl/output.h>
 #include <cutils/native_handle.h>
 #include <gui/bufferqueue/2.0/B2HGraphicBufferProducer.h>
 #include <gui/bufferqueue/2.0/H2BGraphicBufferProducer.h>
-#include <hardware/gralloc.h> // for GRALLOC_USAGE_*
+#include <gui/bufferqueue/2.0/Surface2HGraphicBufferProducer.h>
+#include <hardware/gralloc.h>  // for GRALLOC_USAGE_*
 #include <hidl/HidlSupport.h>
-#include <media/stagefright/foundation/ADebug.h> // for asString(status_t)
-#include <utils/AndroidThreads.h>
+#include <media/stagefright/foundation/ADebug.h>  // for asString(status_t)
 #include <private/android/AHardwareBufferHelpers.h>
-#include <system/window.h> // for NATIVE_WINDOW_QUERY_*
+#include <system/window.h>  // for NATIVE_WINDOW_QUERY_*
+#include <utils/AndroidThreads.h>
 
 #include <algorithm>
 #include <deque>
@@ -112,10 +114,17 @@ using B2HGraphicBufferProducer2 = ::android::hardware::graphics::bufferqueue::
         V2_0::utils::B2HGraphicBufferProducer;
 using H2BGraphicBufferProducer2 = ::android::hardware::graphics::bufferqueue::
         V2_0::utils::H2BGraphicBufferProducer;
+using Surface2HGraphicBufferProducer =
+        ::android::hardware::graphics::bufferqueue::V2_0::utils::Surface2HGraphicBufferProducer;
 using ::android::hardware::media::c2::V1_2::SurfaceSyncObj;
 
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+using AidlGraphicBufferAllocator =
+        ::aidl::android::hardware::media::c2::implementation::GraphicBufferAllocator;
+#else
 using AidlGraphicBufferAllocator =
         ::aidl::android::hardware::media::c2::implementation::LegacyGraphicBufferAllocator;
+#endif
 
 namespace bufferpool2_aidl = ::aidl::android::hardware::media::bufferpool2;
 namespace bufferpool_hidl = ::android::hardware::media::bufferpool::V2_0;
@@ -355,11 +364,6 @@ private:
 Codec2ConfigurableClient::HidlImpl::HidlImpl(const sp<Base>& base)
       : mBase{base},
         mName{[base]() -> C2String {
-// QTI_BEGIN: 2022-03-25: Video: Codec2Client: add nullptr check before accessing Configurable name
-                if (base == nullptr) {
-                    return "";
-                }
-// QTI_END: 2022-03-25: Video: Codec2Client: add nullptr check before accessing Configurable name
                 C2String outName;
                 Return<void> transStatus = base->getName(
                         [&outName](const hidl_string& name) {
@@ -673,8 +677,7 @@ c2_status_t Codec2ConfigurableClient::AidlImpl::query(
     }
     size_t i = 0;
     size_t numQueried = 0;
-    for (auto it = paramPointers.begin();
-            it != paramPointers.end(); ) {
+    for (auto it = paramPointers.begin(); it != paramPointers.end(); ) {
         C2Param* paramPointer = *it;
         if (numStackIndices > 0) {
             --numStackIndices;
@@ -1563,6 +1566,18 @@ private:
     void run() {
         androidSetThreadPriority(gettid(), ANDROID_PRIORITY_AUDIO);
         if (__builtin_available(android 36, *)) {
+            uint32_t tag = 0;
+            if (android::media::codec::provider_->in_process_sw_codec_lfi()) {
+                if (__builtin_available(android 37, *)) {
+                    ApexCodec_MapFn mapFn = ApexCodec_GetMapFn(mApexStore, mComponentName.c_str());
+                    ApexCodec_UnmapFn unmapFn = ApexCodec_GetUnmapFn(
+                            mApexStore, mComponentName.c_str());
+                    tag = C2LinearBufferMapperRegistry::GetInstance()
+                            .RegisterMappingRoutines(mapFn, unmapFn);
+                }
+            }
+            mMappingTag = tag;
+
             ApexCodec_Buffer *input = ApexCodec_Buffer_create();
             ApexCodec_Buffer *output = ApexCodec_Buffer_create();
             ApexCodec_Component_start(mApexComponent);
@@ -1624,6 +1639,10 @@ private:
             ApexCodec_Buffer_destroy(input);
             ApexCodec_Buffer_destroy(output);
             ApexCodec_Component_reset(mApexComponent);
+
+            if (tag != 0) {
+                C2LinearBufferMapperRegistry::GetInstance().UnregisterMappingRoutines(tag);
+            }
         }
     }
 
@@ -1856,6 +1875,17 @@ private:
                 }
             }
 
+            // Some codecs have a frame delay between input frames and output frames.
+            // For these codecs, we need to mark input buffers as done without marking work
+            // done. Work done for these inputs will be marked by later outputs.
+            auto it = mWorkMap.find(frameIndex);
+            if (it != mWorkMap.end()) {
+                for (size_t i = 0; i < it->second->input.buffers.size(); ++i) {
+                    listener->onInputBufferDone(frameIndex, i);
+                }
+                it->second->input.buffers.clear();
+            }
+
             if (!workItems.empty()) {
                 listener->onWorkDone(mComponent, workItems);
             }
@@ -1910,14 +1940,8 @@ private:
                         return;
                     }
                     if (__builtin_available(android 37, *)) {
-                        ApexCodec_MapFn mapFn = ::mmap;
-                        ApexCodec_UnmapFn unmapFn = ::munmap;
-                        if (android::media::codec::provider_->in_process_sw_codec_lfi()) {
-                            mapFn = ApexCodec_GetMapFn(mApexStore, mComponentName.c_str());
-                            unmapFn = ApexCodec_GetUnmapFn(mApexStore, mComponentName.c_str());
-                        }
                         linearView->emplace(_C2BlockFactory::MapLinearWithMapper(
-                                *linearBlock, mapFn, unmapFn).get());
+                                *linearBlock, mMappingTag).get());
                     } else {
                         linearView->emplace((*linearBlock)->map().get());
                     }
@@ -2035,14 +2059,8 @@ private:
                 C2ConstLinearBlock linearBlock =
                         buffer->data().linearBlocks().front();
                 if (__builtin_available(android 37, *)) {
-                    ApexCodec_MapFn mapFn = ::mmap;
-                    ApexCodec_UnmapFn unmapFn = ::munmap;
-                    if (android::media::codec::provider_->in_process_sw_codec_lfi()) {
-                        mapFn = ApexCodec_GetMapFn(mApexStore, mComponentName.c_str());
-                        unmapFn = ApexCodec_GetUnmapFn(mApexStore, mComponentName.c_str());
-                    }
                     linearView->emplace(_C2BlockFactory::MapConstLinearWithMapper(
-                            linearBlock, mapFn, unmapFn).get());
+                            linearBlock, mMappingTag).get());
                 } else {
                     linearView->emplace(linearBlock.map().get());
                 }
@@ -2104,6 +2122,7 @@ private:
     std::weak_ptr<Listener> mListener;
     std::weak_ptr<Component> mComponent;
     C2String mComponentName;
+    uint32_t mMappingTag = 0;
 
     std::thread mThread;
     std::mutex mMutex;
@@ -2193,9 +2212,14 @@ public:
             mCurrent.reset();
             mCurrentInterface.reset();
         }
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+        mCurrent =
+                AidlGraphicBufferAllocator::CreateGraphicBufferAllocator(3 /* maxDequeueCount */);
+#else
         // TODO: integrate initial value with CCodec/CCodecBufferChannel
         mCurrent = AidlGraphicBufferAllocator::CreateLegacyGraphicBufferAllocator(
                 3 /* maxDequeueCount */);
+#endif
         mCurrentInterface = std::make_shared<C2IgbaInterfaceImpl>(
                 c2_aidl::IGraphicBufferAllocator::fromBinder(mCurrent->asBinder()));
         ALOGD("GraphicBufferAllocator created");
@@ -2755,70 +2779,6 @@ std::shared_ptr<C2ParamReflector> Codec2Client::getParamReflector() {
     return std::make_shared<HidlSimpleParamReflector>(mHidlBase1_0);
 };
 
-std::map<uint32_t, std::unique_ptr<C2StructDescriptor>> Codec2Client::describeStructs(
-        const std::vector<uint32_t>& coreIndices) {
-    std::map<uint32_t, std::unique_ptr<C2StructDescriptor>> result;
-    if (coreIndices.empty()) {
-        return result;
-    }
-
-    if (mAidlBase) {
-        std::vector<int32_t> indices;
-        indices.reserve(coreIndices.size());
-        for (uint32_t index : coreIndices) {
-            indices.push_back(static_cast<int32_t>(index));
-        }
-        std::vector<c2_aidl::StructDescriptor> aidlDescs;
-        ::ndk::ScopedAStatus transStatus = mAidlBase->getStructDescriptors(indices, &aidlDescs);
-        if (!transStatus.isOk() && transStatus.getExceptionCode() != EX_SERVICE_SPECIFIC) {
-            LOG(DEBUG) << "describeStructs -- AIDL transaction failed: "
-                       << transStatus.getDescription();
-            return result;
-        }
-        for (const auto& aidlDesc : aidlDescs) {
-            std::unique_ptr<C2StructDescriptor> descriptor;
-            if (c2_aidl::utils::FromAidl(&descriptor, aidlDesc)) {
-                result.emplace(
-                        C2Param::CoreIndex(descriptor->coreIndex()).coreIndex(),
-                        std::move(descriptor));
-            } else {
-                LOG(ERROR) << "describeStructs -- AIDL conversion failed for type "
-                           << aidlDesc.type;
-            }
-        }
-    } else if (mHidlBase1_0) {
-        hidl_vec<c2_hidl::ParamIndex> indices(coreIndices.size());
-        for (size_t i = 0; i < coreIndices.size(); ++i) {
-            indices[i] = static_cast<c2_hidl::ParamIndex>(coreIndices[i]);
-        }
-        Return<void> transStatus = mHidlBase1_0->getStructDescriptors(
-                indices,
-                [&result](c2_hidl::Status status,
-                          const hidl_vec<c2_hidl::StructDescriptor>& descriptors) {
-                    if (status != c2_hidl::Status::OK && status != c2_hidl::Status::NOT_FOUND) {
-                        LOG(DEBUG) << "describeStructs -- HIDL call failed: "
-                                   << static_cast<c2_status_t>(status);
-                        return;
-                    }
-                    for (size_t i = 0; i < descriptors.size(); ++i) {
-                        std::unique_ptr<C2StructDescriptor> descriptor;
-                        if (c2_hidl::utils::objcpy(&descriptor, descriptors[i])) {
-                            result.emplace(
-                                    C2Param::CoreIndex(descriptor->coreIndex()).coreIndex(),
-                                    std::move(descriptor));
-                        } else {
-                            LOG(ERROR) << "describeStructs -- HIDL conversion failed at " << i;
-                        }
-                    }
-                });
-        if (!transStatus.isOk()) {
-            LOG(DEBUG) << "describeStructs -- HIDL transaction failed: "
-                       << transStatus.description();
-        }
-    }
-    return result;
-}
-
 std::vector<std::string> Codec2Client::CacheServiceNames() {
     std::vector<std::string> names;
 
@@ -2878,8 +2838,7 @@ std::vector<std::string> Codec2Client::CacheServiceNames() {
         });
 
     if (__builtin_available(android 36, *)) {
-        if (android::media::codec::provider_->in_process_sw_audio_codec_support()
-                && nullptr != ApexCodec_GetComponentStore()) {
+        if (nullptr != ApexCodec_GetComponentStore()) {
             names.push_back("__ApexCodecs__");
         }
     }
@@ -2927,11 +2886,18 @@ std::shared_ptr<Codec2Client> Codec2Client::CreateFromService(
 
 std::vector<std::shared_ptr<Codec2Client>> Codec2Client::
         CreateFromAllServices() {
-    std::vector<std::shared_ptr<Codec2Client>> clients(
-            GetServiceNames().size());
-    for (size_t i = GetServiceNames().size(); i > 0; ) {
-        --i;
-        clients[i] = _CreateFromIndex(i);
+    std::vector<std::shared_ptr<Codec2Client>> clients;
+    const std::vector<std::string>& serviceNames = GetServiceNames();
+    const size_t numServices = serviceNames.size();
+    clients.reserve(numServices);
+    for (size_t i = 0; i < numServices; ++i) {
+        std::shared_ptr<Codec2Client> client = _CreateFromIndex(i);
+        if (client == nullptr) {
+            LOG(WARNING) << "CreateFromAllServices() -- service \""
+                         << serviceNames[i] << "\" is unavailable.";
+            continue;
+        }
+        clients.push_back(std::move(client));
     }
     return clients;
 }
@@ -2958,8 +2924,11 @@ std::shared_ptr<Codec2Client> Codec2Client::_CreateFromIndex(size_t index) {
                 LOG(VERBOSE) << "Client to Codec2 AIDL service \"" << name << "\" created";
                 std::shared_ptr<c2_aidl::IConfigurable> configurable;
                 ::ndk::ScopedAStatus transStatus = baseStore->getConfigurable(&configurable);
-                CHECK(transStatus.isOk()) << "Codec2 AIDL service \"" << name << "\""
-                                            "does not have IConfigurable.";
+                if (!transStatus.isOk()) {
+                    LOG(ERROR) << "Codec2 AIDL service \"" << name << "\""
+                               "does not have IConfigurable. Possibly C2 HAL crashed just before.";
+                    return nullptr;
+                }
                 return std::make_shared<Codec2Client>(baseStore, configurable, index);
             } else {
                 LOG(ERROR) << "Codec2 AIDL service \"" << name << "\" is not declared";
@@ -3402,6 +3371,10 @@ Codec2Client::Component::~Component() {
     }
 }
 
+::ndk::SpAIBinder Codec2Client::Component::getAidlBase() const {
+    return mAidlBase ? mAidlBase->asBinder() : ::ndk::SpAIBinder();
+}
+
 c2_status_t Codec2Client::Component::createBlockPool(
         C2Allocator::id_t id,
         C2BlockPool::local_id_t* blockPoolId,
@@ -3786,11 +3759,9 @@ c2_status_t Codec2Client::Component::configureVideoTunnel(
     return status;
 }
 
-c2_status_t Codec2Client::Component::setOutputSurface(
-        C2BlockPool::local_id_t blockPoolId,
-        const sp<IGraphicBufferProducer>& surface,
-        uint32_t generation,
-        int maxDequeueCount) {
+c2_status_t Codec2Client::Component::setOutputSurface(C2BlockPool::local_id_t blockPoolId,
+                                                      const sp<Surface>& surface,
+                                                      uint32_t generation, int maxDequeueCount) {
     if (mApexBase) {
         return C2_OMITTED;
     }
@@ -3805,13 +3776,17 @@ c2_status_t Codec2Client::Component::setOutputSurface(
         // Note: Consumer usage is set ahead of the HAL allocator(gba) being set.
         // This is same as HIDL.
         uint64_t consumerUsage = configConsumerUsage(surface);
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
         bool ret = gba->configure(surface, generation, maxDequeueCount);
+#else
+        bool ret = gba->configure(surface ? surface->getIGraphicBufferProducer() : nullptr,
+                                  generation, maxDequeueCount);
+#endif
         ALOGD("setOutputSurface -- generation=%u consumer usage=%#llx",
               generation, (long long)consumerUsage);
         return ret ? C2_OK : C2_CORRUPTED;
     }
     uint64_t bqId = 0;
-
     std::scoped_lock lock(mOutputMutex);
     std::shared_ptr<SurfaceSyncObj> syncObj;
 
@@ -3852,10 +3827,16 @@ c2_status_t Codec2Client::Component::setOutputSurface(
     return status;
 }
 
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+status_t Codec2Client::Component::queueToOutputSurface(const C2ConstGraphicBlock& block,
+                                                       const SurfaceQueueBufferInput& input,
+                                                       SurfaceQueueBufferOutput* output) {
+#else
 status_t Codec2Client::Component::queueToOutputSurface(
         const C2ConstGraphicBlock& block,
         const QueueBufferInput& input,
         QueueBufferOutput* output) {
+#endif
     ScopedTrace trace(ATRACE_TAG,"CCodec::Codec2Client::Component::queueToOutputSurface");
     if (mApexBase) {
         return C2_OMITTED;
@@ -3872,8 +3853,7 @@ status_t Codec2Client::Component::queueToOutputSurface(
     return mOutputBufferQueue->outputBuffer(block, input, output);
 }
 
-uint64_t Codec2Client::Component::configConsumerUsage(
-        const sp<IGraphicBufferProducer>& surface) {
+uint64_t Codec2Client::Component::configConsumerUsage(const sp<Surface>& surface) {
     // set consumer bits
     // TODO: should this get incorporated into setOutputSurface method so that consumer bits
     // can be set atomically?
@@ -3910,6 +3890,27 @@ uint64_t Codec2Client::Component::configConsumerUsage(
     return consumerUsage;
 }
 
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+::android::status_t Codec2Client::Component::getFrameTimestamps(uint64_t frameNumber,
+                                                                nsecs_t* outLatchTime,
+                                                                nsecs_t* outDisplayPresentTime) {
+    if (mApexBase) {
+        return ::android::INVALID_OPERATION;
+    }
+    if (mAidlBase) {
+        std::shared_ptr<AidlGraphicBufferAllocator> gba = mGraphicBufferAllocators->current();
+        if (gba) {
+            return gba->getFrameTimestamps(frameNumber, outLatchTime, outDisplayPresentTime);
+        }
+        return ::android::NO_INIT;
+    }
+    if (mOutputBufferQueue) {
+        return mOutputBufferQueue->getFrameTimestamps(frameNumber, outLatchTime,
+                                                      outDisplayPresentTime);
+    }
+    return ::android::NO_INIT;
+}
+#else
 void Codec2Client::Component::pollForRenderedFrames(FrameEventHistoryDelta* delta) {
     if (mApexBase) {
         return;
@@ -3924,6 +3925,7 @@ void Codec2Client::Component::pollForRenderedFrames(FrameEventHistoryDelta* delt
     }
     mOutputBufferQueue->pollForRenderedFrames(delta);
 }
+#endif
 
 void Codec2Client::Component::setOutputSurfaceMaxDequeueCount(
         int maxDequeueCount) {
@@ -4005,14 +4007,42 @@ void Codec2Client::Component::onBufferAttachedToOutputSurface(
 
 void Codec2Client::Component::onBufferDetachedFromOutputSurface(uint32_t generation,
                                                                 uint64_t bufferId) {
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+    if (mApexBase) {
+        return;
+    }
+    if (mAidlBase) {
+        std::shared_ptr<AidlGraphicBufferAllocator> gba = mGraphicBufferAllocators->current();
+        if (gba) {
+            gba->onBufferDetached(generation, bufferId);
+        }
+        return;
+    }
+    // Nothing to do for mOutputBufferQueue.
+#else
     (void)generation;
     (void)bufferId;
+#endif
 }
 
 void Codec2Client::Component::onBuffersRemovedFromOutputSurface(
         uint32_t generation, const std::vector<uint64_t>& removedBufferIds) {
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+    if (mApexBase) {
+        return;
+    }
+    if (mAidlBase) {
+        std::shared_ptr<AidlGraphicBufferAllocator> gba = mGraphicBufferAllocators->current();
+        if (gba) {
+            gba->onBuffersRemoved(generation, removedBufferIds);
+        }
+        return;
+    }
+    // Nothing to do for mOutputBufferQueue.
+#else
     (void)generation;
     (void)removedBufferIds;
+#endif
 }
 
 void Codec2Client::Component::holdIgbaBlocks(

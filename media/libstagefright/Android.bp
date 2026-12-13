@@ -46,11 +46,6 @@ cc_library_shared {
         "SkipCutBuffer.cpp",
     ],
 
-    cflags: [
-        "-Wall",
-        "-Werror",
-    ],
-
     header_libs: [
         "libmediadrm_headers",
         "media_ndk_headers",
@@ -109,7 +104,7 @@ cc_library_static {
     ],
 
     header_libs: [
-        "libaudioclient_headers",
+        "libaudioclient_headers_system",
         "libbase_headers",
         "libmedia_datasource_headers",
         "media_ndk_headers",
@@ -117,13 +112,7 @@ cc_library_static {
     ],
 
     cflags: [
-        "-Wall",
-        "-Werror",
-        "-Wno-error=deprecated-declarations",
         "-Wno-multichar",
-// QTI_BEGIN: 2019-05-06: Video: av: Strip avextension modifications for libmedia2_jni
-        "-D__NO_AVEXTENSIONS__",
-// QTI_END: 2019-05-06: Video: av: Strip avextension modifications for libmedia2_jni
     ],
 
     sanitize: {
@@ -180,9 +169,6 @@ cc_library_shared {
     ],
 
     cflags: [
-        "-Wall",
-        "-Werror",
-        "-Wno-error=deprecated-declarations",
         "-Wno-multichar",
     ],
 
@@ -215,8 +201,6 @@ cc_library_shared {
     ],
 
     cflags: [
-        "-Wall",
-        "-Werror",
         "-Wno-multichar",
     ],
 
@@ -243,6 +227,7 @@ cc_library {
     ],
 
     srcs: [
+        // go/keep-sorted start
         ":libstagefright_mediacodeclistgenerator_aidl",
         "AACWriter.cpp",
         "ACodec.cpp",
@@ -273,6 +258,7 @@ cc_library {
         "MediaCodecSource.cpp",
         "MediaExtractor.cpp",
         "MediaExtractorFactory.cpp",
+        "MediaMetricsAParcel.cpp",
         "MediaMuxer.cpp",
         "MediaSource.cpp",
         "MediaSync.cpp",
@@ -285,13 +271,13 @@ cc_library {
         "RemoteMediaSource.cpp",
         "SimpleDecodingSource.cpp",
         "StagefrightMediaScanner.cpp",
-        "SurfaceUtils.cpp",
         "ThrottledSource.cpp",
         "Utils.cpp",
         "VideoFrameScheduler.cpp",
         "VideoFrameSchedulerBase.cpp",
         "VideoRenderQualityTracker.cpp",
         "VvcUtils.cpp",
+        // go/keep-sorted end
     ],
 
     aidl: {
@@ -307,7 +293,7 @@ cc_library {
         "android.hidl.allocator@1.0",
         "libaconfig_storage_read_api_cc",
         "libaudioclient_aidl_conversion",
-        "libaudiofoundation",
+        "libaudiofoundation_system",
         "libaudioutils",
         "libbase",
         "libbinder",
@@ -316,9 +302,6 @@ cc_library {
         "libcodec2",
         "libcodec2_vndk",
         "libcutils",
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-        "libcrypto",
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
         "libdatasource",
         "libdl",
         "libdl_android",
@@ -341,15 +324,11 @@ cc_library {
         "libstagefright_foundation",
         "libstagefright_framecapture_utils",
         "libstagefright_omx_utils",
-// QTI_BEGIN: 2018-04-12: Video: httplive: refactor for HLS customization
-        "android.hidl.memory@1.0",
-// QTI_END: 2018-04-12: Video: httplive: refactor for HLS customization
+        "libstagefright_surface_utils",
         "libui",
         "libutils",
         "packagemanager_aidl-cpp",
         "server_configurable_flags",
-        "libaconfig_storage_read_api_cc",
-        "aconfig_mediacodec_flags_c_lib",
         "camera_platform_flags_c_lib",
         "media_quality_aidl_interface-cpp",
     ],
@@ -370,13 +349,6 @@ cc_library {
         "libstagefright_timedtext",
         "libstagefright_webm",
         "libyuv",
-        "libstagefright_mpeg2support_nocrypto"
-// QTI_BEGIN: 2018-02-19: Audio: frameworks/av: enable audio extended features
-    ],
-
-    whole_static_libs: [
-// QTI_END: 2018-02-19: Audio: frameworks/av: enable audio extended features
-        "libavextensions",
     ],
 
     header_libs: [
@@ -399,21 +371,9 @@ cc_library {
 
     export_include_dirs: [
         "include",
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-
-    ],
-
-    include_dirs: [
-        "frameworks/av/media/libavextensions",
-        "frameworks/av/media/libmediaextractor",
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-        "frameworks/av/media/module/mpeg2ts",
     ],
 
     cflags: [
-        "-Wall",
-        "-Werror",
-        "-Wno-error=deprecated-declarations",
         "-Wno-multichar",
     ] + select(soong_config_variable("stagefright", "target_disable_thumbnail_block_model"), {
         true: ["-DDISABLE_BLOCK_MODEL"],

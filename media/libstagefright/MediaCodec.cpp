@@ -14,9 +14,7 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 //#define LOG_NDEBUG 0
-// QTI_END: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 #include "hidl/HidlSupport.h"
 #define LOG_TAG "MediaCodec"
 #define ATRACE_TAG  ATRACE_TAG_VIDEO
@@ -50,6 +48,7 @@
 #include <android/binder_manager.h>
 #include <android/dlext.h>
 #include <android-base/stringprintf.h>
+#include <binder/IBinder.h>
 #include <binder/IMemory.h>
 #include <binder/IServiceManager.h>
 #include <binder/MemoryDealer.h>
@@ -97,9 +96,6 @@
 #include <private/android_filesystem_config.h>
 #include <server_configurable_flags/get_flags.h>
 #include <utils/Singleton.h>
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-#include <stagefright/AVExtensions.h>
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
 
 namespace android {
 
@@ -447,6 +443,7 @@ struct MediaCodec::ResourceManagerServiceProxy :
     void removeClient();
     void markClientForPendingRemoval();
     bool reclaimResource(const std::vector<MediaResourceParcel> &resources);
+    void setClientHandle(const sp<IBinder> &clientHandle);
     void notifyClientCreated();
     void notifyClientStarted(ClientConfigParcel& clientConfig);
     void notifyClientStopped(ClientConfigParcel& clientConfig);
@@ -588,16 +585,12 @@ status_t MediaCodec::ResourceManagerServiceProxy::init() {
     }
 
     // Kill clients pending removal.
-    mService->reclaimResourcesFromClientsPendingRemoval(mPid);
-    return OK;
-}
-
-inline bool IsCodecAvailabilityMetricsFeatureOn() {
-    if (android::media::codec::codec_availability_metrics()) {
-        return true;
+    Status status = mService->reclaimResourcesFromClientsPendingRemoval(mPid);
+    if (!status.isOk()) {
+        ALOGW("%s: reclaimResourcesFromClientsPendingRemoval failed with %s", __func__,
+              status.getMessage());
     }
-
-    return false;
+    return OK;
 }
 
 inline MediaResourceType getResourceType(const std::string& resourceName) {
@@ -646,10 +639,8 @@ std::shared_ptr<IResourceManagerService> MediaCodec::ResourceManagerServiceProxy
     // Register for the callbacks by linking to death notification.
     AIBinder_linkToDeath(mService->asBinder().get(), mDeathRecipient.get(), mCookie);
 
-    if (IsCodecAvailabilityMetricsFeatureOn()) {
-        // Register the globally available system resources with the service.
-        registerGlobalResources_l();
-    }
+    // Register the globally available system resources with the service.
+    registerGlobalResources_l();
 
     // If the RM was restarted, re-register all the resources.
     if (mBinderDied) {
@@ -784,14 +775,22 @@ bool MediaCodec::ResourceManagerServiceProxy::reclaimResource(
     return status.isOk() && success;
 }
 
-void MediaCodec::ResourceManagerServiceProxy::notifyClientCreated() {
+void MediaCodec::ResourceManagerServiceProxy::setClientHandle(const sp<IBinder> &clientHandle) {
     std::scoped_lock lock{mLock};
     std::shared_ptr<IResourceManagerService> service = getService_l();
     if (service == nullptr) {
         ALOGW("Service isn't available");
         return;
     }
-    if (service == NULL) {
+    ::ndk::SpAIBinder ndkHandle(AIBinder_fromPlatformBinder(clientHandle));
+    service->setClientHandle(getClientInfo(), ndkHandle);
+}
+
+void MediaCodec::ResourceManagerServiceProxy::notifyClientCreated() {
+    std::scoped_lock lock{mLock};
+    std::shared_ptr<IResourceManagerService> service = getService_l();
+    if (service == nullptr) {
+        ALOGW("Service isn't available");
         return;
     }
     service->notifyClientCreated(getClientInfo());
@@ -806,9 +805,6 @@ void MediaCodec::ResourceManagerServiceProxy::notifyClientStarted(
         return;
     }
     clientConfig.clientInfo = getClientInfo();
-    if (service == NULL) {
-        return;
-    }
     service->notifyClientStarted(clientConfig);
 }
 
@@ -821,9 +817,6 @@ void MediaCodec::ResourceManagerServiceProxy::notifyClientStopped(
         return;
     }
     clientConfig.clientInfo = getClientInfo();
-    if (service == NULL) {
-        return;
-    }
     service->notifyClientStopped(clientConfig);
 }
 
@@ -836,9 +829,6 @@ void MediaCodec::ResourceManagerServiceProxy::notifyClientConfigChanged(
         return;
     }
     clientConfig.clientInfo = getClientInfo();
-    if (service == NULL) {
-        return;
-    }
     service->notifyClientConfigChanged(clientConfig);
 }
 
@@ -1029,7 +1019,8 @@ public:
         notifyBufferReleased();
     }
 
-    void onBuffersDiscarded(const std::vector<sp<GraphicBuffer>>& buffers) override {
+    void onBuffersDiscarded(const std::vector<sp<GraphicBuffer>> &buffers,
+                            const std::vector<uint64_t> & /*bufferIds*/) override {
 #if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
         std::vector<uint64_t> bufferIds;
         bufferIds.reserve(buffers.size());
@@ -1053,13 +1044,11 @@ public:
 
     bool needsReleaseNotify() override { return true; }
 
-#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(BQ_CONSUMER_ATTACH_CALLBACK)
     void onBufferAttached() override {
         notifyBufferAttached();
     }
 
     bool needsAttachNotify() override { return true; }
-#endif
 };
 
 class BufferCallback : public CodecBase::BufferCallback {
@@ -1107,7 +1096,8 @@ public:
     virtual void onReleaseCompleted() override;
     virtual void onFlushCompleted() override;
     virtual void onError(status_t err, enum ActionCode actionCode) override;
-    virtual void onComponentAllocated(const char *componentName) override;
+    virtual void onComponentAllocated(const char *componentName,
+                                      const sp<IBinder> &componentBinder) override;
     virtual void onComponentConfigured(
             const sp<AMessage> &inputFormat, const sp<AMessage> &outputFormat) override;
 #if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
@@ -1177,10 +1167,16 @@ void CodecCallback::onError(status_t err, enum ActionCode actionCode) {
     notify->post();
 }
 
-void CodecCallback::onComponentAllocated(const char *componentName) {
+void CodecCallback::onComponentAllocated(const char *componentName,
+                                        const sp<IBinder> &componentBinder) {
     sp<AMessage> notify(mNotify->dup());
     notify->setInt32("what", kWhatComponentAllocated);
     notify->setString("componentName", componentName);
+    if (componentBinder != nullptr) {
+        sp<MediaCodec::WrapperObject<sp<IBinder>>> wrappedBinder =
+            new MediaCodec::WrapperObject<sp<IBinder>>(componentBinder);
+        notify->setObject("componentBinder", wrappedBinder);
+    }
     notify->post();
 }
 
@@ -1333,9 +1329,7 @@ sp<MediaCodec> MediaCodec::CreateByType(
     for (size_t i = 0; i < matchingCodecs.size(); ++i) {
         sp<MediaCodec> codec = new MediaCodec(looper, pid, uid);
         AString componentName = matchingCodecs[i];
-// QTI_BEGIN: 2018-04-22: Video: libstagefright: Detect component allocation type
-        status_t ret = codec->init(componentName, true);
-// QTI_END: 2018-04-22: Video: libstagefright: Detect component allocation type
+        status_t ret = codec->init(componentName);
         if (err != NULL) {
             *err = ret;
         }
@@ -1889,7 +1883,13 @@ void MediaCodec::updateMediametrics() {
         mediametrics_setInt64(mMetricsHandle, kCodecPlaybackDurationSec, playbackDurationSec);
     }
     if (mLifetimeStartNs > 0) {
-        nsecs_t lifetime = systemTime(SYSTEM_TIME_MONOTONIC) - mLifetimeStartNs;
+        nsecs_t lifetime = 0;
+        if (__builtin_sub_overflow(systemTime(SYSTEM_TIME_MONOTONIC),
+                                   mLifetimeStartNs, &lifetime) || lifetime < 0) {
+            ALOGW("kCodecLifetimeMs sub-overflow or negative lifetime: "
+                  "invalid monotonic clock state");
+            lifetime = 0;
+        }
         lifetime = lifetime / (1000 * 1000);    // emitted in ms, truncated not rounded
         mediametrics_setInt64(mMetricsHandle, kCodecLifetimeMs, lifetime);
     }
@@ -1900,7 +1900,11 @@ void MediaCodec::updateMediametrics() {
         mediametrics_setInt64(mMetricsHandle, kCodecVideoEncodedBytes, mBytesEncoded);
         int64_t duration = 0;
         if (mLatestEncodedPtsUs > mEarliestEncodedPtsUs) {
-            duration = mLatestEncodedPtsUs - mEarliestEncodedPtsUs;
+            if (__builtin_sub_overflow(mLatestEncodedPtsUs, mEarliestEncodedPtsUs, &duration)) {
+                ALOGW("kCodecVideoEncodedDurationUs sub-overflow: "
+                      "mLatestEncodedPtsUs - mEarliestEncodedPtsUs > INT64_MAX");
+                duration = INT64_MAX;
+            }
         }
         mediametrics_setInt64(mMetricsHandle, kCodecVideoEncodedDurationUs, duration);
         mediametrics_setInt64(mMetricsHandle, kCodecVideoEncodedFrames, mFramesEncoded);
@@ -2216,6 +2220,10 @@ void MediaCodec::updateCodecImportance(const sp<AMessage>& msg) {
 }
 
 void MediaCodec::updatePictureProfile(const sp<AMessage>& msg, bool applyDefaultProfile) {
+    if (mDomain != DOMAIN_VIDEO && mDomain != DOMAIN_IMAGE && mDomain != DOMAIN_UNKNOWN) {
+        return;
+    }
+
     if (!(msg->contains(KEY_PICTURE_PROFILE_HANDLE) || msg->contains(KEY_PICTURE_PROFILE_ID) ||
           applyDefaultProfile)) {
         return;
@@ -2585,9 +2593,7 @@ static CodecBase *CreateCCodec() {
 sp<CodecBase> MediaCodec::GetCodecBase(const AString &name, const char *owner) {
     if (owner) {
         if (strcmp(owner, "default") == 0) {
-// QTI_BEGIN: 2023-07-20: Audio: MediaCodec: use AVFactory to create ACodec by owner
-            return AVFactory::get()->createACodec();
-// QTI_END: 2023-07-20: Audio: MediaCodec: use AVFactory to create ACodec by owner
+            return new ACodec;
         } else if (strncmp(owner, "codec2", 6) == 0) {
             return CreateCCodec();
         }
@@ -2625,9 +2631,7 @@ static const CodecListCache &GetCodecListCache() {
     return sCache;
 }
 
-// QTI_BEGIN: 2018-04-22: Video: libstagefright: Detect component allocation type
-status_t MediaCodec::init(const AString &name, bool nameIsType) {
-// QTI_END: 2018-04-22: Video: libstagefright: Detect component allocation type
+status_t MediaCodec::init(const AString &name) {
     ScopedTrace trace(ATRACE_TAG, "MediaCodec::Init#native");
     status_t err = mResourceManagerProxy->init();
     if (err != OK) {
@@ -2650,31 +2654,23 @@ status_t MediaCodec::init(const AString &name, bool nameIsType) {
     bool secureCodec = false;
     const char *owner = "";
     if (!name.startsWith("android.filter.")) {
-        //make sure if the component name contains qcom/qti, we don't return error
-        //as these components are not present in media_codecs.xml and MediaCodecList won't find
-        //these component by findCodecByName
-        //Video and Flac decoder are present in list so exclude them.
-        if ((!(name.find("qcom", 0) > 0 || name.find("qti", 0) > 0 || name.find("filter", 0) > 0)
-              || name.find("video", 0) > 0 || name.find("flac", 0) > 0 || name.find("c2.qti", 0) >= 0)
-              && !(name.find("tme",0) > 0)) {
-            err = mGetCodecInfo(name, &mCodecInfo);
-            if (err != OK) {
-                mErrorLog.log(LOG_TAG, base::StringPrintf(
+        err = mGetCodecInfo(name, &mCodecInfo);
+        if (err != OK) {
+            mErrorLog.log(LOG_TAG, base::StringPrintf(
                     "Getting codec info with name '%s' failed (err=%d)", name.c_str(), err));
-                mCodec = NULL;  // remove the codec.
-                return err;
-            }
-
-            if (mCodecInfo == nullptr) {
-                mErrorLog.log(LOG_TAG, base::StringPrintf(
+            mCodec = NULL;  // remove the codec.
+            return err;
+        }
+        if (mCodecInfo == nullptr) {
+            mErrorLog.log(LOG_TAG, base::StringPrintf(
                     "Getting codec info with name '%s' failed", name.c_str()));
-                return NAME_NOT_FOUND;
-            }
-            secureCodec = name.endsWith(".secure");
-            Vector<AString> mediaTypes;
-            mCodecInfo->getSupportedMediaTypes(&mediaTypes);
-            for (size_t i = 0; i < mediaTypes.size(); ++i) {
-                if (mediaTypes[i].startsWith("video/")) {
+            return NAME_NOT_FOUND;
+        }
+        secureCodec = name.endsWith(".secure");
+        Vector<AString> mediaTypes;
+        mCodecInfo->getSupportedMediaTypes(&mediaTypes);
+        for (size_t i = 0; i < mediaTypes.size(); ++i) {
+            if (mediaTypes[i].startsWith("video/")) {
                 mDomain = DOMAIN_VIDEO;
                 break;
             } else if (mediaTypes[i].startsWith("audio/")) {
@@ -2685,8 +2681,7 @@ status_t MediaCodec::init(const AString &name, bool nameIsType) {
                 break;
             }
         }
-      }
-      owner = (mCodecInfo) ? mCodecInfo->getOwnerName() : "default";
+        owner = mCodecInfo->getOwnerName();
     }
 
     mCodec = mGetCodecBase(name, owner);
@@ -2724,13 +2719,12 @@ status_t MediaCodec::init(const AString &name, bool nameIsType) {
             std::unique_ptr<CodecBase::BufferCallback>(
                     new BufferCallback(new AMessage(kWhatCodecNotify, this))));
     sp<AMessage> msg = new AMessage(kWhatInit, this);
-    msg->setObject("codecInfo", mCodecInfo);
-    // name may be different from mCodecInfo->getCodecName() if we stripped
-    // ".secure"
+    if (mCodecInfo) {
+        msg->setObject("codecInfo", mCodecInfo);
+        // name may be different from mCodecInfo->getCodecName() if we stripped
+        // ".secure"
+    }
     msg->setString("name", name);
-// QTI_BEGIN: 2018-04-22: Video: libstagefright: Detect component allocation type
-    msg->setInt32("nameIsType", nameIsType);
-// QTI_END: 2018-04-22: Video: libstagefright: Detect component allocation type
 
     // initial naming setup covers the period before the first call to ::configure().
     // after that, we manage this through ::configure() and the setup message.
@@ -3053,11 +3047,6 @@ status_t MediaCodec::configure(
     msg->setMessage("format", format);
     msg->setInt32("flags", flags);
     msg->setObject("surface", surface);
-// QTI_BEGIN: 2018-04-12: Video: media: Set "encoder" if encoder component is initialized
-    if (flags & CONFIGURE_FLAG_ENCODE) {
-        msg->setInt32("encoder", 1);
-    }
-// QTI_END: 2018-04-12: Video: media: Set "encoder" if encoder component is initialized
 
     if (crypto != NULL || descrambler != NULL) {
         if (crypto != NULL) {
@@ -3356,8 +3345,8 @@ static void loadCodecProperties(mediaformatshaper::shaperHandle_t shaperHandle,
                     // separate that, so setMap() sees the triple  kind, key, value
                     const char *kind = &mapSrc[mappingPrefixLen];
                     const char *sep = strchr(kind, '-');
+                    const char *key = sep+1;
                     if (sep != NULL) {
-                        const char *key = sep+1;
                          std::string xkind = std::string(kind, sep-kind);
                         (void)(sShaperOps->setMap)(shaperHandle, xkind.c_str(),
                                                    key, target.c_str());
@@ -3738,7 +3727,7 @@ status_t MediaCodec::start() {
     // NOTE:
     // - added system resources are used only for logging metrics.
     // - adding these system resources doesn't change the behavior of the reclamation.
-    if (IsCodecAvailabilityMetricsFeatureOn()) {
+    {
         Mutexed<std::vector<InstanceResourceInfo>>::Locked resourcesLocked(mRequiredResourceInfo);
         for (const InstanceResourceInfo& resource : *resourcesLocked) {
             resources.push_back(getMediaResourceParcel(resource));
@@ -4232,13 +4221,6 @@ status_t MediaCodec::getCodecInfo(sp<MediaCodecInfo> *codecInfo) const {
 
     sp<RefBase> obj;
     CHECK(response->findObject("codecInfo", &obj));
-// QTI_BEGIN: 2018-05-03: Audio: Add gracefull exit for extended audio codecs.
-
-    if (static_cast<MediaCodecInfo *>(obj.get()) == nullptr) {
-        ALOGE("codec info not found");
-        return NAME_NOT_FOUND;
-    }
-// QTI_END: 2018-05-03: Audio: Add gracefull exit for extended audio codecs.
     *codecInfo = static_cast<MediaCodecInfo *>(obj.get());
 
     return OK;
@@ -4638,7 +4620,7 @@ inline void MediaCodec::initClientConfigParcel(ClientConfigParcel& clientConfig)
     clientConfig.id = mCodecId;
 }
 
-void MediaCodec::stopCryptoAsync() {
+void MediaCodec::stopCryptoAsync(bool keepLooper) {
     if (mCryptoAsync) {
         sp<RefBase> obj;
         sp<MediaCodecBuffer> buffer;
@@ -4649,6 +4631,18 @@ void MediaCodec::stopCryptoAsync() {
                 buffer = decltype(buffer.get())(obj.get());
                 mBufferChannel->discardBuffer(buffer);
             }
+        }
+        // When keepLooper is true (e.g., during flush), we clear queued stale
+        // crypto operations but retain mCryptoLooper and mCryptoAsync for reuse.
+        // When keepLooper is false (e.g., during stop, release, or teardown),
+        // we unregister the handler and stop the looper thread to prevent leaks.
+        if (!keepLooper) {
+            if (mCryptoLooper) {
+                mCryptoLooper->unregisterHandler(mCryptoAsync->id());
+                mCryptoLooper->stop();
+                mCryptoLooper.clear();
+            }
+            mCryptoAsync.clear();
         }
     }
 }
@@ -4889,6 +4883,14 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
 
                     CHECK(msg->findString("componentName", &mComponentName));
 
+                    sp<RefBase> obj;
+                    sp<IBinder> codecBinder;
+                    if (msg->findObject("componentBinder", &obj)) {
+                        sp<MediaCodec::WrapperObject<sp<IBinder>>> wrappedBinder =
+                            static_cast<MediaCodec::WrapperObject<sp<IBinder>> *>(obj.get());
+                        codecBinder = wrappedBinder->value;
+                    }
+
                     if (mTracer) {
                         mTracer->setCodecInfo(mComponentName.c_str(), mCodecId);
                     }
@@ -4923,6 +4925,12 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
 
                     mResourceManagerProxy->addResource(MediaResource::CodecResource(
                             mFlags & kFlagIsSecure, toMediaResourceSubType(mIsHardware, mDomain)));
+
+                    if (android::media::codec::reclaim_resources_on_process_frozen()) {
+                        if (codecBinder != nullptr) {
+                            mResourceManagerProxy->setClientHandle(codecBinder);
+                        }
+                    }
 
                     if (mTracer) {
                         StateEvent allocateEvent(kCodecTraceStateAllocated);
@@ -5592,17 +5600,12 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
             (void)msg->findObject("codecInfo", &codecInfo);
             AString name;
             CHECK(msg->findString("name", &name));
-// QTI_BEGIN: 2018-04-22: Video: libstagefright: Detect component allocation type
-            int32_t nameIsType;
-            msg->findInt32("nameIsType", &nameIsType);
-// QTI_END: 2018-04-22: Video: libstagefright: Detect component allocation type
 
             sp<AMessage> format = new AMessage;
-            format->setObject("codecInfo", codecInfo);
+            if (codecInfo) {
+                format->setObject("codecInfo", codecInfo);
+            }
             format->setString("componentName", name);
-// QTI_BEGIN: 2018-04-22: Video: libstagefright: Detect component allocation type
-            format->setInt32("nameIsType", nameIsType);
-// QTI_END: 2018-04-22: Video: libstagefright: Detect component allocation type
 
             mCodec->initiateAllocateComponent(format);
             break;
@@ -5709,18 +5712,16 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
             uint32_t flags;
             CHECK(msg->findInt32("flags", (int32_t *)&flags));
 
-            if (android::media::codec::provider_->null_output_surface_support()) {
-                if (obj == nullptr
-                        && (flags & CONFIGURE_FLAG_DETACHED_SURFACE)
-                        && !(flags & CONFIGURE_FLAG_ENCODE)) {
-                    sp<Surface> surface = getOrCreateDetachedSurface();
-                    if (surface == nullptr) {
-                        mErrorLog.log(
-                                LOG_TAG, "Detached surface mode is not supported by this codec");
-                        PostReplyWithError(replyID, INVALID_OPERATION);
-                    }
-                    obj = surface;
+            if (obj == nullptr
+                    && (flags & CONFIGURE_FLAG_DETACHED_SURFACE)
+                    && !(flags & CONFIGURE_FLAG_ENCODE)) {
+                sp<Surface> surface = getOrCreateDetachedSurface();
+                if (surface == nullptr) {
+                    mErrorLog.log(
+                            LOG_TAG, "Detached surface mode is not supported by this codec");
+                    PostReplyWithError(replyID, INVALID_OPERATION);
                 }
+                obj = surface;
             }
 
             if (obj != NULL) {
@@ -5922,35 +5923,8 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
                         // do not support unsetting surface
                         mErrorLog.log(LOG_TAG, "Unsetting surface is not supported");
                         err = BAD_VALUE;
-                    } else if (android::media::codec::provider_->null_output_surface_support()) {
-                        err = handleSetSurface(surface, true /* callCodec */);
                     } else {
-                        uint32_t generation;
-                        err = connectToSurface(surface, &generation);
-                        if (err == ALREADY_EXISTS) {
-                            // reconnecting to same surface
-                            err = OK;
-                        } else {
-                            if (err == OK) {
-                                if (mFlags & kFlagUsesSoftwareRenderer) {
-                                    if (mSoftRenderer != NULL
-                                            && (mFlags & kFlagPushBlankBuffersOnShutdown)) {
-                                        pushBlankBuffersToNativeWindow(mSurface.get());
-                                    }
-                                    surface->setDequeueTimeout(-1);
-                                    mSoftRenderer = new SoftwareRenderer(surface);
-                                    // TODO: check if this was successful
-                                } else {
-                                    err = mCodec->setSurface(surface, generation);
-                                }
-                            }
-                            if (err == OK) {
-                                (void)disconnectFromSurface();
-                                mSurface = surface;
-                                mSurfaceGeneration = generation;
-                            }
-                            mReliabilityContextMetrics.setOutputSurfaceCount++;
-                        }
+                        err = handleSetSurface(surface, true /* callCodec */);
                     }
                     break;
                 }
@@ -6181,40 +6155,11 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
 
             bool forceSync = false;
             if (asyncNotify != nullptr && mSurface != NULL) {
-                if (android::media::codec::provider_->null_output_surface_support()) {
-                    if (handleSetSurface(getOrCreateDetachedSurface(), true /* callCodec */,
-                                         true /* onShutDown */) != OK) {
-                        // We were not able to detach the surface, so force
-                        // synchronous release.
-                        forceSync = true;
-                    }
-                } else {
-                    if (!mDetachedSurface) {
-                        uint64_t usage = 0;
-                        if (mSurface->getConsumerUsage(&usage) != OK) {
-                            usage = 0;
-                        }
-                        mDetachedSurface.reset(new ReleaseSurface(usage));
-                    }
-                    if (mSurface != mDetachedSurface->getSurface()) {
-                        uint32_t generation;
-                        status_t err =
-                            connectToSurface(mDetachedSurface->getSurface(), &generation);
-                        ALOGW_IF(err != OK, "error connecting to release surface: err = %d", err);
-                        if (err == OK && !(mFlags & kFlagUsesSoftwareRenderer)) {
-                            err = mCodec->setSurface(mDetachedSurface->getSurface(), generation);
-                            ALOGW_IF(err != OK, "error setting release surface: err = %d", err);
-                        }
-                        if (err == OK) {
-                            (void)disconnectFromSurface();
-                            mSurface = mDetachedSurface->getSurface();
-                            mSurfaceGeneration = generation;
-                        } else {
-                            // We were not able to switch the surface, so force
-                            // synchronous release.
-                            forceSync = true;
-                        }
-                    }
+                if (handleSetSurface(getOrCreateDetachedSurface(), true /* callCodec */,
+                                     true /* onShutDown */) != OK) {
+                    // We were not able to detach the surface, so force
+                    // synchronous release.
+                    forceSync = true;
                 }
             }
 
@@ -6582,7 +6527,7 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
             mReplyID = replyID;
             // TODO: skip flushing if already FLUSHED
             setState(FLUSHING);
-            stopCryptoAsync();
+            stopCryptoAsync(true);
             mCodec->signalFlush();
             returnBuffersToCodec();
             mInputBufferRetryQueue.clear();
@@ -7187,8 +7132,7 @@ status_t MediaCodec::onQueueInputBuffer(const sp<AMessage> &msg) {
     CryptoPlugin::SubSample ss;
     CryptoPlugin::Pattern pattern;
 
-    if (android::media::codec::provider_->secure_codecs_require_crypto()
-            && (mFlags & kFlagIsSecure) && !hasCryptoOrDescrambler()) {
+    if ((mFlags & kFlagIsSecure) && !hasCryptoOrDescrambler()) {
         mErrorLog.log(LOG_TAG, "Crypto or descrambler must be given for secure codec");
         return INVALID_OPERATION;
     }
@@ -7419,20 +7363,11 @@ status_t MediaCodec::onQueueInputBuffer(const sp<AMessage> &msg) {
     }
 
     if (offset + size > buffer->capacity()) {
-// QTI_BEGIN: 2018-02-19: Audio: frameworks/av: enable audio extended features
-        if ( ((int)size < 0) && !(flags & BUFFER_FLAG_EOS)) {
-            size = 0;
-            ALOGD("EOS, reset size to zero");
-        } else {
-// QTI_END: 2018-02-19: Audio: frameworks/av: enable audio extended features
-            mErrorLog.log(LOG_TAG, base::StringPrintf(
+        mErrorLog.log(LOG_TAG, base::StringPrintf(
                 "buffer offset and size goes beyond the capacity: "
                 "offset=%zu, size=%zu, cap=%zu",
                 offset, size, buffer->capacity()));
-// QTI_BEGIN: 2018-02-19: Audio: frameworks/av: enable audio extended features
-            return -EINVAL;
-        }
-// QTI_END: 2018-02-19: Audio: frameworks/av: enable audio extended features
+        return -EINVAL;
     }
     buffer->setRange(offset, size);
     status_t err = OK;
@@ -8049,26 +7984,13 @@ status_t MediaCodec::handleSetSurface(const sp<Surface> &surface, bool callCodec
 }
 
 status_t MediaCodec::handleSetSurface(const sp<Surface> &surface) {
-    if (android::media::codec::provider_->null_output_surface_support()) {
-        return handleSetSurface(surface, false /* callCodec */);
-    }
-
-    status_t err = OK;
-    if (mSurface != NULL) {
-        (void)disconnectFromSurface();
-    }
-    if (surface != NULL) {
-        uint32_t generation;
-        err = connectToSurface(surface, &generation);
-        if (err == OK) {
-            mSurface = surface;
-            mSurfaceGeneration = generation;
-        }
-    }
-    return err;
+    return handleSetSurface(surface, false /* callCodec */);
 }
 
 void MediaCodec::onInputBufferAvailable() {
+    if (mCallback == nullptr) {
+        return;
+    }
     int32_t index;
     std::shared_ptr<BufferEvent> event;
     if (mTracer) {
@@ -8086,6 +8008,9 @@ void MediaCodec::onInputBufferAvailable() {
 }
 
 void MediaCodec::onOutputBufferAvailable() {
+    if (mCallback == nullptr) {
+        return;
+    }
     ScopedTrace trace(ATRACE_TAG, "MediaCodec::onOutputBufferAvailable#native");
     int32_t index;
     std::shared_ptr<BufferEvent> event;
@@ -8260,16 +8185,6 @@ status_t MediaCodec::amendOutputFormatWithCodecSpecificData(
     AString mime;
     CHECK(mOutputFormat->findString("mime", &mime));
 
-// QTI_BEGIN: 2018-05-31: Video: libstagefirght: Add changes to handle multiple slices in writer
-    int32_t nalLengthBistream = 0;
-// QTI_END: 2018-05-31: Video: libstagefirght: Add changes to handle multiple slices in writer
-// QTI_BEGIN: 2021-03-19: Video: libstagefright: Add changes to handle multiple slices in writer
-    if (!mOutputFormat->findInt32("feature-nal-length-bitstream", &nalLengthBistream)) {
-        mOutputFormat->findInt32(
-                "vendor.qti-ext-enc-nal-length-bs.num-bytes", &nalLengthBistream);
-    }
-// QTI_END: 2021-03-19: Video: libstagefright: Add changes to handle multiple slices in writer
-
     if (!strcasecmp(mime.c_str(), MEDIA_MIMETYPE_VIDEO_AVC)) {
         // Codec specific data should be SPS and PPS in a single buffer,
         // each prefixed by a startcode (0x00 0x00 0x00 0x01).
@@ -8281,47 +8196,17 @@ status_t MediaCodec::amendOutputFormatWithCodecSpecificData(
         const uint8_t *data = buffer->data();
         size_t size = buffer->size();
 
-// QTI_BEGIN: 2018-06-19: Video: libstagefirght: Add changes to handle multiple slices in writer
-        if (!memcmp(data, "\x00\x00\x00\x01", 4)) {
-            nalLengthBistream = 0;
-        }
-// QTI_END: 2018-06-19: Video: libstagefirght: Add changes to handle multiple slices in writer
-// QTI_BEGIN: 2018-05-31: Video: libstagefirght: Add changes to handle multiple slices in writer
-        if (!nalLengthBistream) {
-            const uint8_t *nalStart;
-            size_t nalSize;
-            while (getNextNALUnit(&data, &size, &nalStart, &nalSize, true) == OK) {
-                sp<ABuffer> csd = new ABuffer(nalSize + 4);
-                memcpy(csd->data(), "\x00\x00\x00\x01", 4);
-                memcpy(csd->data() + 4, nalStart, nalSize);
-// QTI_END: 2018-05-31: Video: libstagefirght: Add changes to handle multiple slices in writer
+        const uint8_t *nalStart;
+        size_t nalSize;
+        while (getNextNALUnit(&data, &size, &nalStart, &nalSize, true) == OK) {
+            sp<ABuffer> csd = new ABuffer(nalSize + 4);
+            memcpy(csd->data(), "\x00\x00\x00\x01", 4);
+            memcpy(csd->data() + 4, nalStart, nalSize);
 
-// QTI_BEGIN: 2018-05-31: Video: libstagefirght: Add changes to handle multiple slices in writer
-                mOutputFormat->setBuffer(
-// QTI_END: 2018-05-31: Video: libstagefirght: Add changes to handle multiple slices in writer
-                        base::StringPrintf("csd-%u", csdIndex).c_str(), csd);
+            mOutputFormat->setBuffer(
+                    base::StringPrintf("csd-%u", csdIndex).c_str(), csd);
 
-// QTI_BEGIN: 2018-05-31: Video: libstagefirght: Add changes to handle multiple slices in writer
-                ++csdIndex;
-            }
-        } else {
-            int32_t bytesLeft = size;
-            const uint8_t *tmp = data;
-            while (bytesLeft > 4) {
-                int32_t nalSize = 0;
-                std::copy(tmp, tmp+4, reinterpret_cast<uint8_t *>(&nalSize));
-                nalSize = ntohl(nalSize);
-                sp<ABuffer> csd = new ABuffer(nalSize + 4);
-                memcpy(csd->data(), tmp, nalSize + 4);
-
-                mOutputFormat->setBuffer(
-                        AStringPrintf("csd-%u", csdIndex).c_str(), csd);
-
-                tmp += nalSize + 4;
-                bytesLeft -= (nalSize + 4);
-                ++csdIndex;
-            }
-// QTI_END: 2018-05-31: Video: libstagefirght: Add changes to handle multiple slices in writer
+            ++csdIndex;
         }
 
         if (csdIndex != 2) {

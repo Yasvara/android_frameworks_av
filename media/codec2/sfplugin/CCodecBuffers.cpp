@@ -14,9 +14,7 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 //#define LOG_NDEBUG 0
-// QTI_END: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 #define LOG_TAG "CCodecBuffers"
 #define ATRACE_TAG  ATRACE_TAG_VIDEO
 #include <utils/Log.h>
@@ -528,14 +526,23 @@ OutputBuffers::BufferAction OutputBuffers::popFromStashAndRegister(
     *c2Buffer = entry.buffer;
     sp<AMessage> outputFormat = entry.format;
 
-    if (entry.notify && outputFormat && mFormat != outputFormat) {
+    if (entry.notify && mFormat != outputFormat) {
+        // TODO: refactor with CCodec::RevertOutputFormatIfNeeded to reduce code duplication
+        sp<AMessage> diff = outputFormat->changesFrom(mFormat);
+        diff->removeEntryByName(KEY_HDR10_PLUS_INFO);
+        diff->removeEntryByName(KEY_PICTURE_TYPE);
+        diff->removeEntryByName(KEY_VIDEO_QP_AVERAGE);
+
+        // Only log if there are "significant" changes
+        if (diff->countEntries() != 0) {
+            ALOGV("[%s] popFromStashAndRegister: output format reference changed: %p -> %p",
+                  mName, mFormat.get(), outputFormat.get());
+            ALOGV("[%s] popFromStashAndRegister: at %lldus, output format changed to %s",
+                  mName, (long long)entry.timestamp, outputFormat->debugString().c_str());
+        }
         updateSkipCutBuffer(outputFormat);
         // Trigger image data processing to the new format
         mLastImageData.clear();
-        ALOGV("[%s] popFromStashAndRegister: output format reference changed: %p -> %p",
-                mName, mFormat.get(), outputFormat.get());
-        ALOGD("[%s] popFromStashAndRegister: at %lldus, output format changed to %s",
-                mName, (long long)entry.timestamp, outputFormat->debugString().c_str());
         setFormat(outputFormat);
     }
 
@@ -642,12 +649,7 @@ sp<ABuffer> LocalBufferPool::newBuffer(size_t capacity) {
             return nullptr;
         }
     }
-// QTI_BEGIN: 2024-05-09: Video: CCodecBuffers: allocate vector by using reserve API
-    std::vector<uint8_t> vec;
-    // Use reserve to avoid overhead of CPU & memory cycles in place of constructor which does
-    // implicit initialization with zero.
-    vec.reserve(capacity);
-// QTI_END: 2024-05-09: Video: CCodecBuffers: allocate vector by using reserve API
+    std::vector<uint8_t> vec(capacity);
     mUsedSize += vec.capacity();
     return new VectorBuffer(std::move(vec), shared_from_this());
 }
@@ -709,12 +711,6 @@ bool FlexBuffersImpl::releaseSlot(
     }
     std::shared_ptr<C2Buffer> result = mBuffers[index].compBuffer.lock();
     if (!result) {
-// QTI_BEGIN: 2022-12-08: Video: CCodec: Avoid OOB memory access in some cases
-        if (!c2buffer) {
-            clientBuffer->clearC2BufferRefs();
-            return true;
-        }
-// QTI_END: 2022-12-08: Video: CCodec: Avoid OOB memory access in some cases
         result = clientBuffer->asC2Buffer();
         clientBuffer->clearC2BufferRefs();
         mBuffers[index].compBuffer = result;
@@ -835,12 +831,6 @@ bool BuffersArrayImpl::returnBuffer(
     ALOGV("[%s] %s: matching buffer found (index=%zu)", mName, __func__, index);
     std::shared_ptr<C2Buffer> result = mBuffers[index].compBuffer.lock();
     if (!result) {
-// QTI_BEGIN: 2022-12-08: Video: CCodec: Avoid OOB memory access in some cases
-        if (!c2buffer) {
-            clientBuffer->clearC2BufferRefs();
-            return true;
-        }
-// QTI_END: 2022-12-08: Video: CCodec: Avoid OOB memory access in some cases
         result = clientBuffer->asC2Buffer();
         clientBuffer->clearC2BufferRefs();
         mBuffers[index].compBuffer = result;
@@ -1628,17 +1618,6 @@ std::function<sp<Codec2Buffer>()> LinearOutputBuffers::getAlloc() {
     };
 }
 
-// QTI_BEGIN: 2021-06-01: Video: EXPERIMENTAL: CCodec: Add metadata buffer support for linear output buffers
-// LinearMetadataOutputBuffers
-
-std::function<sp<Codec2Buffer>()> LinearMetadataOutputBuffers::getAlloc() {
-    return [format = mFormat]{
-        // TODO: proper max output size
-        return new LocalLinearMetadataBuffer(format, new ABuffer(kLinearBufferSize));
-    };
-}
-
-// QTI_END: 2021-06-01: Video: EXPERIMENTAL: CCodec: Add metadata buffer support for linear output buffers
 // GraphicOutputBuffers
 
 sp<Codec2Buffer> GraphicOutputBuffers::wrap(const std::shared_ptr<C2Buffer> &buffer) {

@@ -343,6 +343,7 @@ status_t ClientProxy::obtainBuffer(Buffer* buffer, const struct timespec *reques
                     mClientInServer ? FUTEX_WAIT_PRIVATE : FUTEX_WAIT, old & ~CBLK_FUTEX_WAKE, ts);
             status_t error = ret == -1 ? errno : 0; // clock_gettime can affect errno
             ALOGD_IF(ret == -1 && error == 0, "%s: futex failed but no error set.", __func__);
+
             // update total elapsed time spent waiting
             if (measure) {
                 struct timespec after;
@@ -361,9 +362,7 @@ status_t ClientProxy::obtainBuffer(Buffer* buffer, const struct timespec *reques
                 before = after;
                 beforeIsValid = true;
             }
-// QTI_BEGIN: 2015-12-18: Audio: libmedia: Preserve futex return status in client obtainBuffer
             switch (error) {
-// QTI_END: 2015-12-18: Audio: libmedia: Preserve futex return status in client obtainBuffer
             case 0:            // normal wakeup by server, or by binderDied()
                 ALOGV("%s: wake success", __func__);
                 break;
@@ -376,9 +375,7 @@ status_t ClientProxy::obtainBuffer(Buffer* buffer, const struct timespec *reques
                 ALOGD("%s: benign status '%s' (recheck)", __func__, strerror(error));
                 break;
             default:
-// QTI_BEGIN: 2015-12-18: Audio: libmedia: Preserve futex return status in client obtainBuffer
                 status = error;
-// QTI_END: 2015-12-18: Audio: libmedia: Preserve futex return status in client obtainBuffer
                 ALOGE("%s: unexpected error %s", __func__, strerror(error));
                 goto end;
             }
@@ -847,6 +844,50 @@ int32_t AudioTrackServerProxy::getRear() const
 void AudioTrackServerProxy::start()
 {
     mStopLast = android_atomic_acquire_load(&mCblk->u.mStreaming.mStop);
+}
+
+__attribute__((no_sanitize("integer")))
+status_t ServerProxy::flushFromFrame(media::audio::common::FlushFromFrameAccuracy accuracy,
+                                      int64_t requestedPosition,
+                                      int64_t* actualFlushedPosition) {
+    if (!mIsOut) {
+        ALOGW("%s: called on input", __func__);
+        return INVALID_OPERATION;
+    }
+
+    // handle any pending flush requests.
+    flushBufferIfNeeded();
+
+    int32_t front = mCblk->u.mStreaming.mFront;
+    const int32_t rear = android_atomic_acquire_load(&mCblk->u.mStreaming.mRear);
+    const ssize_t filled = audio_utils::safe_sub_overflow(rear, front);
+    if (requestedPosition >= mReleased && requestedPosition <= (mReleased + filled)) {
+        ;  // position within client buffer
+    } else if (accuracy == media::audio::common::FlushFromFrameAccuracy::BEST_EFFORT) {
+        // clamp within achievable region.
+        requestedPosition = std::clamp(requestedPosition, mReleased, mReleased + filled);
+    } else {
+        ALOGD("%s: out-of-range exact accuracy:%d requested:%lld filled:%zd released:%lld",
+                __func__, (int) accuracy, (long long) requestedPosition,
+                filled, (long long) mReleased);
+        return BAD_VALUE;
+    }
+
+    const int64_t flushFrames = filled - (requestedPosition - mReleased);
+    int32_t newRear;
+    (void) __builtin_sub_overflow(rear, flushFrames, &newRear);
+    ALOGD("%s: flushing %lld frames, newRear:%d", __func__, (long long)flushFrames, newRear);
+    android_atomic_release_store(newRear, &mCblk->u.mStreaming.mRear);
+    if (actualFlushedPosition != nullptr) {
+        *actualFlushedPosition = requestedPosition;
+    }
+    ALOGD("%s: accuracy:%d requested:%lld actual:%lld front:%d rear:%d filled:%zd released:%lld",
+            __func__,
+            (int)accuracy,
+            (long long)requestedPosition,
+            actualFlushedPosition ? (long long)*actualFlushedPosition : -1LL,
+            front, rear, filled, (long long)mReleased);
+    return NO_ERROR;
 }
 
 __attribute__((no_sanitize("integer")))

@@ -14,9 +14,7 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 //#define LOG_NDEBUG 0
-// QTI_END: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 #define LOG_TAG "NuPlayerDriver"
 #include <inttypes.h>
 #include <android-base/macros.h>
@@ -35,6 +33,7 @@
 #include <media/stagefright/foundation/ByteUtils.h>
 #include <media/stagefright/MediaClock.h>
 #include <media/stagefright/MetaData.h>
+#include <media/stagefright/MediaMetricsAParcel.h>
 #include <media/stagefright/Utils.h>
 #include <media/stagefright/FoundationUtils.h>
 
@@ -45,10 +44,6 @@ using ::android::base::StringPrintf;
 
 static const int kDumpLockRetries = 50;
 static const int kDumpLockSleepUs = 20000;
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-#include "mediaplayerservice/AVNuExtensions.h"
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-#include "mediaplayerservice/AVMediaServiceExtensions.h"
 
 namespace android {
 
@@ -95,9 +90,7 @@ NuPlayerDriver::NuPlayerDriver(pid_t pid)
       mRebufferingAtExit(false),
       mLooper(new ALooper),
       mMediaClock(new MediaClock),
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-      mPlayer(AVNuFactory::get()->createNuPlayer(pid, mMediaClock)),
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
+      mPlayer(new NuPlayer(pid, mMediaClock)),
       mPlayerFlags(0),
       mCachedPlayerIId(PLAYER_PIID_INVALID),
       mMetricsItem(NULL),
@@ -198,9 +191,6 @@ status_t NuPlayerDriver::setDataSource(int fd, int64_t offset, int64_t length) {
     }
     ATRACE_END();
 
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-    AVNuUtils::get()->printFileName(fd);
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
     return mAsyncResult;
 }
 
@@ -879,6 +869,10 @@ status_t NuPlayerDriver::setParameter(
 
 status_t NuPlayerDriver::getParameter(int key, Parcel *reply) {
 
+    if (reply == nullptr) {
+        return INVALID_OPERATION;
+    }
+
     if (key == FOURCC('m','t','r','X')) {
         // mtrX -- a play on 'metrics' (not matrix)
         // gather current info all together, parcel it, and send it back
@@ -886,8 +880,8 @@ status_t NuPlayerDriver::getParameter(int key, Parcel *reply) {
 
         // ensure mMetricsItem stability while writing to parcel
         Mutex::Autolock autoLock(mMetricsLock);
-        if (mMetricsItem != NULL) {
-            mMetricsItem->writeToParcel(reply);
+        if (mMetricsItem != nullptr) {
+            (void) MediaMetricsToParcel(mMetricsItem, reply);
         }
         return OK;
     }
@@ -918,8 +912,6 @@ status_t NuPlayerDriver::getMetadata(
     meta.appendBool(
             Metadata::kSeekAvailable,
             mPlayerFlags & NuPlayer::Source::FLAG_CAN_SEEK);
-
-    AVMediaServiceUtils::get()->appendMeta(&meta);
 
     return OK;
 }
@@ -1104,7 +1096,10 @@ void NuPlayerDriver::notifyListener_l(
                     // don't send completion event when looping
                     return;
                 }
-
+                if (property_get_bool("persist.debug.sf.stats", false)) {
+                    Vector<String16> args;
+                    dump(-1, args);
+                }
                 mPlayer->pause();
                 mState = STATE_PAUSED;
             }

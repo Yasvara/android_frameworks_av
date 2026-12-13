@@ -64,7 +64,7 @@ cc_library_shared {
     ],
 
     header_libs: [
-        "libaudiohal_headers",
+        "libaudiohal_headers_system",
         "libmedia_headers",
     ],
 

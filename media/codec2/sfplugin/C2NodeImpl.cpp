@@ -25,7 +25,6 @@
 #include <C2Debug.h>
 #include <C2PlatformSupport.h>
 
-#include <android_media_codec.h>
 #include <media/stagefright/foundation/ColorUtils.h>
 #include <ui/Fence.h>
 #include <ui/GraphicBuffer.h>
@@ -201,57 +200,12 @@ void C2NodeImpl::getConsumerUsageBits(uint64_t *usage) {
 
 void C2NodeImpl::getInputBufferParams(IAidlNode::InputBufferParams *params) {
     params->bufferCountActual = 16;
-// QTI_BEGIN: 2025-04-15: Video: Codec2: Query buffer count from HAL for low resolutions
-    uint32_t compBufferCountActual = 0;
-// QTI_END: 2025-04-15: Video: Codec2: Query buffer count from HAL for low resolutions
 
     // WORKAROUND: having more slots improve performance while consuming
     // more memory. This is a temporary workaround to reduce memory for
     // larger-than-4K scenario.
-// QTI_BEGIN: 2025-04-15: Video: Codec2: Query buffer count from HAL for low resolutions
-    {
-// QTI_END: 2025-04-15: Video: Codec2: Query buffer count from HAL for low resolutions
+    if (mWidth * mHeight > 4096 * 2340) {
         std::shared_ptr<Codec2Client::Component> comp = mComp.lock();
-// QTI_BEGIN: 2025-07-07: Video: Codec2: Update buffer count only for lookahead session
-
-        auto isLookaheadEncode = [comp] () {
-            std::vector<std::shared_ptr<C2ParamDescriptor>> paramDescriptors;
-            auto c2err = comp->querySupportedParams(&paramDescriptors);
-            if (c2err != C2_OK) {
-                ALOGE("getInputBufferParams: querySupportedParams failed %d", c2err);
-                return false;
-            }
-            uint32_t encModeIndex = 0;
-            std::string encModeString = "qti-ext-encoding-mode";
-            for (auto &pd: paramDescriptors) {
-                if (encModeString.find(pd->name()) != std::string::npos) {
-                    encModeIndex = pd->index();
-                    break;
-                }
-            }
-            if (encModeIndex == 0) {
-                return false;
-            }
-            std::vector<std::unique_ptr<C2Param>> queriedParams;
-            c2err = comp->query({}, {encModeIndex}, C2_DONT_BLOCK, &queriedParams);
-            if (c2err == C2_OK || c2err == C2_BAD_INDEX) {
-                for (auto &p : queriedParams) {
-                    if (p->index() == encModeIndex) {
-                        typedef C2StreamParam<C2Setting, C2SimpleValueStruct<uint32_t>,
-                                            kParamIndexDelay> C2VideoEncodingMode;
-                        const C2VideoEncodingMode *encMode =
-                                reinterpret_cast<const C2VideoEncodingMode *>(p.get());
-                        if (encMode->value & 4) {
-                            ALOGI("getInputBufferParams: LookaheadEncode enabled");
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
-        };
-
-// QTI_END: 2025-07-07: Video: Codec2: Update buffer count only for lookahead session
         C2PortActualDelayTuning::input inputDelay(0);
         C2ActualPipelineDelayTuning pipelineDelay(0);
         c2_status_t c2err = C2_NOT_FOUND;
@@ -260,38 +214,14 @@ void C2NodeImpl::getInputBufferParams(IAidlNode::InputBufferParams *params) {
                     {&inputDelay, &pipelineDelay}, {}, C2_DONT_BLOCK, nullptr);
         }
         if (c2err == C2_OK || c2err == C2_BAD_INDEX) {
-// QTI_BEGIN: 2025-04-15: Video: Codec2: Query buffer count from HAL for low resolutions
-            compBufferCountActual = 4;
-            compBufferCountActual += (inputDelay ? inputDelay.value : 0u);
-            compBufferCountActual += (pipelineDelay ? pipelineDelay.value : 0u);
-        } else {
-            ALOGW("getInputBufferParams: component query failed with error %d", c2err);
-        }
-
-        if (mWidth * mHeight > 4096 * 2340) {
-            if (compBufferCountActual > 0) {
-                params->bufferCountActual = compBufferCountActual;
-            }
-        } else {
-            // overwrite component buffer count if it is more than
-            // params->bufferCountActual (16) for 4k or lower resolutions
-// QTI_END: 2025-04-15: Video: Codec2: Query buffer count from HAL for low resolutions
-// QTI_BEGIN: 2025-07-07: Video: Codec2: Update buffer count only for lookahead session
-            if (isLookaheadEncode() && compBufferCountActual > params->bufferCountActual) {
-// QTI_END: 2025-07-07: Video: Codec2: Update buffer count only for lookahead session
-// QTI_BEGIN: 2025-04-15: Video: Codec2: Query buffer count from HAL for low resolutions
-                params->bufferCountActual = compBufferCountActual;
-            }
-// QTI_END: 2025-04-15: Video: Codec2: Query buffer count from HAL for low resolutions
+            params->bufferCountActual = 4;
+            params->bufferCountActual += (inputDelay ? inputDelay.value : 0u);
+            params->bufferCountActual += (pipelineDelay ? pipelineDelay.value : 0u);
         }
     }
 
     params->frameWidth = mWidth;
     params->frameHeight = mHeight;
-// QTI_BEGIN: 2025-04-15: Video: Codec2: Query buffer count from HAL for low resolutions
-    ALOGD("getInputBufferParams: wxh %dx%d, delay %d",
-        params->frameWidth, params->frameHeight, params->bufferCountActual);
-// QTI_END: 2025-04-15: Video: Codec2: Query buffer count from HAL for low resolutions
 }
 
 void C2NodeImpl::setConsumerUsageBits(uint64_t usage) {
@@ -445,41 +375,18 @@ void C2NodeImpl::setFrameSize(uint32_t width, uint32_t height) {
 }
 
 void C2NodeImpl::onInputBufferDone(c2_cntr64_t index) {
-    if (android::media::codec::provider_->input_surface_throttle()) {
-        Mutexed<BuffersTracker>::Locked buffers(mBuffersTracker);
-        auto it = buffers->mIdsInUse.find(index.peeku());
-        if (it == buffers->mIdsInUse.end()) {
-            ALOGV("Untracked input index %llu (maybe already removed)", index.peekull());
-            return;
-        }
-        int32_t bufferId = it->second;
-        (void)buffers->mIdsInUse.erase(it);
-        buffers->mAvailableIds.push_back(bufferId);
-    } else {
-        if (!hasBufferSource()) {
-            return;
-        }
-        int32_t bufferId = 0;
-        {
-            Mutexed<BuffersTracker>::Locked buffers(mBuffersTracker);
-            auto it = buffers->mIdsInUse.find(index.peeku());
-            if (it == buffers->mIdsInUse.end()) {
-                ALOGV("Untracked input index %llu (maybe already removed)", index.peekull());
-                return;
-            }
-            bufferId = it->second;
-            (void)buffers->mIdsInUse.erase(it);
-        }
-        notifyInputBufferEmptied(bufferId);
+    Mutexed<BuffersTracker>::Locked buffers(mBuffersTracker);
+    auto it = buffers->mIdsInUse.find(index.peeku());
+    if (it == buffers->mIdsInUse.end()) {
+        ALOGV("Untracked input index %llu (maybe already removed)", index.peekull());
+        return;
     }
+    int32_t bufferId = it->second;
+    (void)buffers->mIdsInUse.erase(it);
+    buffers->mAvailableIds.push_back(bufferId);
 }
 
 void C2NodeImpl::onInputBufferEmptied() {
-    if (!android::media::codec::provider_->input_surface_throttle()) {
-        ALOGE("onInputBufferEmptied should not be called "
-              "when input_surface_throttle is false");
-        return;
-    }
     if (!hasBufferSource()) {
         return;
     }

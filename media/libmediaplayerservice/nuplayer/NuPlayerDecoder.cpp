@@ -14,9 +14,7 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 //#define LOG_NDEBUG 0
-// QTI_END: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 #define LOG_TAG "NuPlayerDecoder"
 #include <utils/Log.h>
 #include <inttypes.h>
@@ -41,26 +39,13 @@
 #include <media/stagefright/MediaCodec.h>
 #include <media/stagefright/MediaDefs.h>
 #include <media/stagefright/MediaErrors.h>
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-#include <stagefright/AVExtensions.h>
-#include "mediaplayerservice/AVNuExtensions.h"
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
 #include <media/stagefright/SurfaceUtils.h>
 #include <mpeg2ts/ATSParser.h>
 #include <gui/Surface.h>
 
-#undef ATRACE_TAG
 #define ATRACE_TAG ATRACE_TAG_AUDIO
 #include <utils/Trace.h>
 
-#include <gui/SurfaceComposerClient.h>
-#include <gui/DisplayInfo.h>
-#include <ui/StaticDisplayInfo.h>
-#include <ui/DynamicDisplayInfo.h>
-#include <gui/DisplayEventReceiver.h>
-#include <utils/Looper.h>
-
-#include <android-base/properties.h>
 #include <android-base/stringprintf.h>
 using ::android::base::StringPrintf;
 
@@ -110,10 +95,7 @@ NuPlayer::Decoder::Decoder(
       mNumVideoTemporalLayerAllowed(1),
       mCurrentMaxVideoTemporalLayerId(0),
       mResumePending(false),
-// QTI_BEGIN: 2020-11-23: Video: Nuplayer: Use video render rate from video decoder
-      mComponentName("decoder"),
-      mVideoRenderFps(0.0f) {
-// QTI_END: 2020-11-23: Video: Nuplayer: Use video render rate from video decoder
+      mComponentName("decoder") {
     mCodecLooper = new ALooper;
     mCodecLooper->setName("NPDecoder-CL");
     mCodecLooper->start(false, false, ANDROID_PRIORITY_AUDIO);
@@ -121,7 +103,6 @@ NuPlayer::Decoder::Decoder(
 }
 
 NuPlayer::Decoder::~Decoder() {
-    teardownVsyncCallbacks();
     // Need to stop looper first since mCodec could be accessed on the mDecoderLooper.
     stopLooper();
     if (mCodec != NULL) {
@@ -353,45 +334,12 @@ void NuPlayer::Decoder::onConfigure(const sp<AMessage> &format) {
     mIsAudio = !strncasecmp("audio/", mime.c_str(), 6);
     mIsVideoAVC = !strcasecmp(MEDIA_MIMETYPE_VIDEO_AVC, mime.c_str());
 
-// QTI_BEGIN: 2023-07-07: Video: Nuplayer: Add latency logs for video and audio calls in nuplayer.
-    logLatencyBegin(mIsAudio ? "audioStart" : "videoStart");
-
-// QTI_END: 2023-07-07: Video: Nuplayer: Add latency logs for video and audio calls in nuplayer.
     mComponentName = mime;
     mComponentName.append(" decoder");
     ALOGV("[%s] onConfigure (surface=%p)", mComponentName.c_str(), mSurface.get());
 
-    // Extract resolution early for VSync decision
-    int32_t videoWidth = 0, videoHeight = 0;
-    bool shouldEnableVsync = false;
-    if (!mIsAudio) {
-        format->findInt32("width", &videoWidth);
-        format->findInt32("height", &videoHeight);
-
-        // Make VSync decision before codec creation
-        int32_t videoFrameRate = 0;
-        format->findInt32("frame-rate", &videoFrameRate);
-        if (videoWidth > 0 && videoHeight > 0) {
-            shouldEnableVsync = shouldEnableVsyncForVideo(mime, videoWidth, videoHeight, videoFrameRate);
-            if (shouldEnableVsync) {
-                ALOGI("[%s] Initializing VSync", mComponentName.c_str());
-                initializeVsyncCallbacks();
-            }
-            if (mRenderer != NULL) {
-                mRenderer->setVsyncMode(mVsyncModeEnabled.load(std::memory_order_acquire));
-            }
-        }
-    }
-
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-    mCodec = AVUtils::get()->createCustomComponentByName(mCodecLooper, mime.c_str(), false /* encoder */, format);
-    if (mCodec == NULL) {
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
     mCodec = MediaCodec::CreateByType(
             mCodecLooper, mime.c_str(), false /* encoder */, NULL /* err */, mPid, mUid, format);
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-    }
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
     int32_t secure = 0;
     if (format->findInt32("secure", &secure) && secure != 0) {
         if (mCodec != NULL) {
@@ -435,66 +383,6 @@ void NuPlayer::Decoder::onConfigure(const sp<AMessage> &format) {
     mIsEncryptedObservedEarlier = mIsEncryptedObservedEarlier || mIsEncrypted;
     ALOGV("onConfigure mCrypto: %p (%d)  mIsSecure: %d",
             crypto.get(), (crypto != NULL ? crypto->getStrongCount() : 0), mIsSecure);
-// QTI_BEGIN: 2020-09-24: Video: media: drop frame with corrupt flag
-    // set flag to drop frame with corrupt flag
-    format->setInt32("vendor.qti-ext-dec-drop-corrupt.value", 1);
-// QTI_END: 2020-09-24: Video: media: drop frame with corrupt flag
-
-    // Set downscaler extension for qti video decoders based on display resolution
-    if (!mIsAudio) {
-        // Get primary display information
-        std::vector<PhysicalDisplayId> displayIds = SurfaceComposerClient::getPhysicalDisplayIds();
-
-        if (!displayIds.empty()) {
-            // Get the primary display (first in list)
-            PhysicalDisplayId primaryDisplayId = displayIds[0];
-
-            // Get dynamic display info (contains resolution)
-            ui::DynamicDisplayInfo dynamicInfo;
-            status_t result = SurfaceComposerClient::getDynamicDisplayInfoFromId(
-                primaryDisplayId.value, &dynamicInfo);
-
-            if (result == NO_ERROR) {
-                // Get the active display mode to access resolution
-                std::optional<ui::DisplayMode> activeMode = dynamicInfo.getActiveDisplayMode();
-
-                if (activeMode.has_value()
-                        && activeMode->resolution.width > 0
-                        && activeMode->resolution.height > 0) {
-                    int32_t displayWidth = 0;
-                    int32_t displayHeight = 0;
-
-                    // Get raw video source dimensions
-                    int32_t videoWidth = 0, videoHeight = 0;
-                    if (format->findInt32("width", &videoWidth)
-                            && format->findInt32("height", &videoHeight)
-                            && videoWidth > 0 && videoHeight > 0) {
-                        bool videoIsPortrait = videoHeight > videoWidth;
-                        bool displayIsPortrait = (activeMode->resolution.height > activeMode->resolution.width);
-                        bool needsSwap = (videoIsPortrait != displayIsPortrait);
-                        if (needsSwap) {
-                            displayWidth = activeMode->resolution.height;
-                            displayHeight = activeMode->resolution.width;
-                        } else {
-                            displayWidth = activeMode->resolution.width;
-                            displayHeight = activeMode->resolution.height;
-                        }
-                        // Add displayWidth and displayHeight to vendor extension.
-                        if (videoWidth > displayWidth || videoHeight > displayHeight){
-                            format->setInt32("vendor.qti-ext-down-scalar.output-width", displayWidth);
-                            format->setInt32("vendor.qti-ext-down-scalar.output-height", displayHeight);
-                        }
-                    }
-                } else {
-                    ALOGW("NuPlayerDecoder: No active display mode found");
-                }
-            } else {
-                ALOGW("NuPlayerDecoder: Failed to get display info, result=%d", result);
-            }
-        } else {
-            ALOGW("NuPlayerDecoder: No physical displays found");
-        }
-    }
 
     err = mCodec->configure(
             format, mSurface, crypto, 0 /* flags */);
@@ -508,10 +396,6 @@ void NuPlayer::Decoder::onConfigure(const sp<AMessage> &format) {
     }
     rememberCodecSpecificData(format);
 
-// QTI_BEGIN: 2023-06-23: Video: Nuplayer: Handle get input/output format errors cleanly
-    // Do not assume mCodec is in configured state. There are some race conditions which will
-    // move mCodec to error state after configure() has returned success.
-    // As a temporary fix, handle the error case cleanly, without assert check.
     err = mCodec->getOutputFormat(&mOutputFormat);
     if (err == OK) {
         err = mCodec->getInputFormat(&mInputFormat);
@@ -524,7 +408,6 @@ void NuPlayer::Decoder::onConfigure(const sp<AMessage> &format) {
         handleError(err);
         return;
     }
-// QTI_END: 2023-06-23: Video: Nuplayer: Handle get input/output format errors cleanly
 
     {
         Mutex::Autolock autolock(mStatsLock);
@@ -558,9 +441,6 @@ void NuPlayer::Decoder::onConfigure(const sp<AMessage> &format) {
 
     mPaused = false;
     mResumePending = false;
-// QTI_BEGIN: 2023-07-07: Video: Nuplayer: Add latency logs for video and audio calls in nuplayer.
-    logLatencyEnd(mIsAudio ? "audioStart" : "videoStart");
-// QTI_END: 2023-07-07: Video: Nuplayer: Add latency logs for video and audio calls in nuplayer.
 }
 
 void NuPlayer::Decoder::onSetParameters(const sp<AMessage> &params) {
@@ -602,9 +482,6 @@ void NuPlayer::Decoder::onSetParameters(const sp<AMessage> &params) {
 
     if (needAdjustLayers) {
         float decodeFrameRate = mFrameRateTotal;
-// QTI_BEGIN: 2019-11-06: Video: Nuplayer: Update request input buffer delay as per fps
-        float operating_rate;
-// QTI_END: 2019-11-06: Video: Nuplayer: Update request input buffer delay as per fps
         // enable temporal layering optimization only if we know the layering depth
         if (mNumVideoTemporalLayerTotal > 1) {
             int32_t layerId;
@@ -626,12 +503,7 @@ void NuPlayer::Decoder::onSetParameters(const sp<AMessage> &params) {
         }
 
         sp<AMessage> codecParams = new AMessage();
-// QTI_BEGIN: 2019-11-06: Video: Nuplayer: Update request input buffer delay as per fps
-        operating_rate = decodeFrameRate * mPlaybackSpeed;
-        if ((int)operating_rate > 100)
-            mRequestInputBufferDelay = (1000.f/operating_rate) * 1000LL;
-        codecParams->setFloat("operating-rate", operating_rate);
-// QTI_END: 2019-11-06: Video: Nuplayer: Update request input buffer delay as per fps
+        codecParams->setFloat("operating-rate", decodeFrameRate * mPlaybackSpeed);
         mCodec->setParameters(codecParams);
     }
 
@@ -645,11 +517,7 @@ void NuPlayer::Decoder::onSetParameters(const sp<AMessage> &params) {
 }
 
 void NuPlayer::Decoder::onSetRenderer(const sp<Renderer> &renderer) {
-    std::lock_guard<std::mutex> lock(mVsyncMutex);
     mRenderer = renderer;
-    if (renderer != NULL && mVsyncModeEnabled.load(std::memory_order_acquire)) {
-        renderer->setVsyncMode(true);
-    }
 }
 
 void NuPlayer::Decoder::onResume(bool notifyComplete) {
@@ -715,10 +583,6 @@ void NuPlayer::Decoder::onShutdown(bool notifyComplete) {
 
     // if there is a pending resume request, notify complete now
     notifyResumeCompleteIfNecessary();
-
-    // Stop the VSync thread before releasing the codec so it cannot post
-    // with a null codec and trigger spurious handleError(NO_INIT) calls.
-    teardownVsyncCallbacks();
 
     if (mCodec != NULL) {
         err = mCodec->release();
@@ -946,13 +810,6 @@ bool NuPlayer::Decoder::handleAnOutputBuffer(
         buffer->meta()->setInt64("frameIndex", frameIndex);
     }
 
-// QTI_BEGIN: 2020-11-23: Video: Nuplayer: Use video render rate from video decoder
-    if (mVideoRenderFps > 0.0f) {
-        buffer->meta()->setFloat("renderFps", mVideoRenderFps);
-        mVideoRenderFps = 0.0f; //Reset the value after setting to renderer once
-    }
-
-// QTI_END: 2020-11-23: Video: Nuplayer: Use video render rate from video decoder
     bool eos = flags & MediaCodec::BUFFER_FLAG_EOS;
     // we do not expect CODECCONFIG or SYNCFRAME for decoder
 
@@ -986,14 +843,6 @@ bool NuPlayer::Decoder::handleAnOutputBuffer(
         }
 
         mSkipRenderingUntilMediaTimeUs = -1;
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-    } else if ((flags & MediaCodec::BUFFER_FLAG_DATACORRUPT) &&
-            AVNuUtils::get()->dropCorruptFrame()) {
-        ALOGV("[%s] dropping corrupt buffer at time %lld as requested.",
-                     mComponentName.c_str(), (long long)timeUs);
-        reply->post();
-        return true;
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
     }
 
     // wait until 1st frame comes out to signal resume complete
@@ -1023,16 +872,6 @@ void NuPlayer::Decoder::handleOutputFormatChange(const sp<AMessage> &format) {
         notify->setInt32("what", kWhatVideoSizeChanged);
         notify->setMessage("format", format);
         notify->post();
-// QTI_BEGIN: 2020-11-23: Video: Nuplayer: Use video render rate from video decoder
-
-        // Use the render rate from decoder, if decoder has set it.
-        float renderRate = 0.0f;
-        if (format->findFloat("vendor.qti-ext-dec-output-render-frame-rate.value",
-                 &renderRate) && renderRate > 0.0f) {
-            mVideoRenderFps = renderRate;
-            ALOGI("Got video render rate from decoder as %f", mVideoRenderFps);
-        }
-// QTI_END: 2020-11-23: Video: Nuplayer: Use video render rate from video decoder
     } else if (mRenderer != NULL) {
         uint32_t flags;
         int64_t durationUs;
@@ -1045,7 +884,7 @@ void NuPlayer::Decoder::handleOutputFormatChange(const sp<AMessage> &format) {
         if (getAudioDeepBufferSetting() // override regardless of source duration
                 || ((mSource->getDuration(&durationUs) == OK)
                         && (durationUs > AUDIO_SINK_MIN_DEEP_BUFFER_DURATION_US)
-                        && (numChannels == 2)
+                        && (numChannels <= 2)
                         && (sampleRate <= SAMPLE_RATE_HZ_MAX))) {
             flags = AUDIO_OUTPUT_FLAG_DEEP_BUFFER;
         } else {
@@ -1128,9 +967,6 @@ status_t NuPlayer::Decoder::fetchInputData(sp<AMessage> &reply) {
                     // treat seamless format change separately
                     formatChange = !seamlessFormatChange;
                 }
-// QTI_BEGIN: 2018-04-12: Video: httplive: refactor for HLS customization
-                AVNuUtils::get()->checkFormatChange(&formatChange, accessUnit);
-// QTI_END: 2018-04-12: Video: httplive: refactor for HLS customization
 
                 // For format or time change, return EOS to queue EOS input,
                 // then wait for EOS on output.
@@ -1277,16 +1113,6 @@ bool NuPlayer::Decoder::onInputBufferFetched(const sp<AMessage> &msg) {
             }
         }
 
-// QTI_BEGIN: 2019-10-20: Video: stagefright: Set HDR10+ sample metadata to codec
-        sp<ABuffer> hdr10PlusInfo;
-        if (buffer->meta()->findBuffer("hdr10-plus-info", &hdr10PlusInfo) &&
-                hdr10PlusInfo != NULL) {
-           sp<AMessage> hdr10PlusMsg = new AMessage;
-           hdr10PlusMsg->setBuffer("hdr10-plus-info", hdr10PlusInfo);
-           mCodec->setParameters(hdr10PlusMsg);
-        }
-
-// QTI_END: 2019-10-20: Video: stagefright: Set HDR10+ sample metadata to codec
         int64_t timeUs = 0;
         uint32_t flags = 0;
         CHECK(buffer->meta()->findInt64("timeUs", &timeUs));
@@ -1564,158 +1390,5 @@ void NuPlayer::Decoder::notifyResumeCompleteIfNecessary() {
     }
 }
 
-
-// VSync decision function based on codec type and resolution
-bool NuPlayer::Decoder::shouldEnableVsyncForVideo(
-        const AString& mime,
-        int32_t width,
-        int32_t height,
-        int32_t frameRate) {
-
-    // Calculate total pixels
-    int64_t pixels = (int64_t)width * height;
-
-    bool isVideoCodec = (
-        !strcasecmp(MEDIA_MIMETYPE_VIDEO_HEVC, mime.c_str()) ||
-        !strcasecmp(MEDIA_MIMETYPE_VIDEO_AV1, mime.c_str()) ||
-        !strcasecmp(MEDIA_MIMETYPE_VIDEO_AVC, mime.c_str())
-    );
-
-    if (isVideoCodec && pixels <= 2073600 && frameRate > 0 && frameRate <= 30) {
-        ALOGD(" VSync callback support for (%dx%d) [%s] codec @ %dfps",
-              width, height, mime.c_str(), frameRate);
-        return true;
-    } else {
-        ALOGI(" VSync callback not supported for (%dx%d) [%s] codec @ %dfps",
-              width, height, mime.c_str(), frameRate);
-        return false;
-    }
-}
-
-// VSync initialization — enabled by default for eligible video sessions.
-// Controlled by debug.nuplayer.vsync_mode (default: true).
-void NuPlayer::Decoder::initializeVsyncCallbacks() {
-    // Check property to enable VSync mode
-    bool enableVsync = property_get_bool("debug.nuplayer.vsync_mode", true);
-    constexpr int32_t kAndroidApi202604 = 202604;
-    int32_t vendorVersion = ::android::base::GetIntProperty<int32_t>("ro.vendor.api_level", -1);
-    if (!enableVsync || (vendorVersion < kAndroidApi202604)) {
-        return;
-    }
-    // Create DisplayEventReceiver for VSync events
-    mVsyncReceiver = std::make_unique<DisplayEventReceiver>();
-    status_t err = mVsyncReceiver->initCheck();
-    if (err != NO_ERROR) {
-        ALOGE("NuPlayerDecoder: Failed to initialize DisplayEventReceiver: %d", err);
-        mVsyncReceiver.reset();
-        return;
-    }
-
-    // Create Looper for VSync thread
-    mVsyncLooper = new Looper(false);
-    mVsyncLooper->addFd(
-            mVsyncReceiver->getFd(),
-            0,
-            Looper::EVENT_INPUT,
-            VsyncCallback,
-            this);
-
-    // Set VSync rate (1 = every VSync)
-    mVsyncReceiver->setVsyncRate(1);
-
-    // Start VSync thread
-    mVsyncModeEnabled.store(true, std::memory_order_release);
-    mVsyncThread = std::thread(&NuPlayer::Decoder::vsyncThreadLoop, this);
-
-    ALOGD("NuPlayerDecoder: VSync callbacks initialized successfully");
-}
-
-void NuPlayer::Decoder::teardownVsyncCallbacks() {
-    if (!mVsyncModeEnabled.load(std::memory_order_acquire)) {
-        return;
-    }
-    mVsyncModeEnabled.store(false, std::memory_order_release);
-    mVsyncLooper->wake();
-    if (mVsyncThread.joinable()) {
-        ALOGV("NuPlayerDecoder: Waiting for VSync thread to finish");
-        mVsyncThread.join();
-    }
-    mVsyncLooper->removeFd(mVsyncReceiver->getFd());
-    mVsyncLooper.clear();
-    mVsyncReceiver.reset();
-    ALOGV("NuPlayerDecoder: VSync resources cleaned up");
-}
-
-void NuPlayer::Decoder::vsyncThreadLoop() {
-    ALOGV("NuPlayerDecoder: VSync thread loop started");
-
-    // Use pollOnce (not pollAll): pollOnce returns after each epoll_wait so the
-    // loop re-checks mVsyncModeEnabled every iteration. pollAll() re-loops while
-    // a callback fires, which can swallow teardown's wake() and block join().
-    // wake() uses a latched eventfd, so the indefinite (-1) wait is always
-    // interrupted at teardown without needing a poll timeout.
-    while (mVsyncModeEnabled.load(std::memory_order_acquire)) {
-        int result = mVsyncLooper->pollOnce(-1);
-
-        if (result == Looper::POLL_ERROR) {
-            ALOGE("NuPlayerDecoder: VSync looper poll error");
-            break;
-        }
-    }
-
-    ALOGV("NuPlayerDecoder: VSync thread loop ended");
-}
-
-int NuPlayer::Decoder::VsyncCallback(int /* fd */, int events, void* data) {
-    if (events & Looper::EVENT_INPUT) {
-        NuPlayer::Decoder* decoder = (NuPlayer::Decoder*)data;
-        decoder->processVsyncEvents();
-    }
-    return 1; // Keep the callback active
-}
-
-void NuPlayer::Decoder::processVsyncEvents() {
-    DisplayEventReceiver::Event events[8];
-    ssize_t n = mVsyncReceiver->getEvents(events, 8);
-
-    for (ssize_t i = 0; i < n; i++) {
-        const DisplayEventReceiver::Event& event = events[i];
-
-        if (event.header.type == DisplayEventType::DISPLAY_EVENT_VSYNC) {
-            int64_t vsyncTimestampNs = event.header.timestamp;
-            int64_t vsyncPeriodNs = event.vsync.vsyncData.frameInterval;
-
-            // Get the expected presentation time for this vsync
-            int64_t expectedPresentTimeNs =
-                event.vsync.vsyncData.preferredExpectedPresentationTime();
-
-            // Calculate VSync interval in milliseconds
-            float vsyncIntervalMs = vsyncPeriodNs / 1000000.0f;
-            ALOGV("NuPlayerDecoder: VSync event - timestamp: %" PRId64 " ns, "
-                  "expectedPresent: %" PRId64 " ns, interval: %.2f ms (%.1f Hz)",
-                  vsyncTimestampNs, expectedPresentTimeNs, vsyncIntervalMs,
-                  vsyncIntervalMs > 0.0f ? 1000.0f / vsyncIntervalMs : 0.0f);
-
-            // Notify renderer of VSync event with timing information
-            sp<Renderer> renderer;
-            {
-                std::lock_guard<std::mutex> lock(mVsyncMutex);
-                renderer = mRenderer;
-            }
-            if (renderer != NULL) {
-                sp<AMessage> msg = new AMessage(NuPlayer::Renderer::kWhatVsyncEvent, renderer);
-
-                // Pass vsync timing information to Renderer
-                msg->setInt64("expectedPresentTimeNs", expectedPresentTimeNs);
-                msg->setInt64("vsyncPeriodNs", vsyncPeriodNs);
-
-                msg->post();
-                ALOGV("NuPlayerDecoder: Notified renderer with vsync timing");
-            }
-        } else {
-            ALOGV("NuPlayerDecoder: Non-VSync event type: %d", event.header.type);
-        }
-    }
-}
-
 }  // namespace android
+

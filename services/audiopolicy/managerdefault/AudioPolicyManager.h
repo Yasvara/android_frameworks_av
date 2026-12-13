@@ -47,6 +47,7 @@
 #include <AudioInputDescriptor.h>
 #include <AudioOutputDescriptor.h>
 #include <AudioPolicyMix.h>
+#include <AudioRoutingCache.h>
 #include <EffectDescriptor.h>
 #include <PreferredMixerAttributesInfo.h>
 #include <SoundTriggerSession.h>
@@ -302,6 +303,9 @@ public:
                 const audio_attributes_t &attributes, uid_t uid, bool forVolume,
                 AudioDeviceTypeAddrVector *devices);
 
+
+        virtual void initRoutingCache(int fd) override;
+
         virtual audio_io_handle_t getOutputForEffect(const effect_descriptor_t *desc = NULL);
         virtual status_t registerEffect(const effect_descriptor_t *desc,
                                         audio_io_handle_t io,
@@ -331,9 +335,6 @@ public:
 
         status_t setAllowedCapturePolicy(uid_t uid, audio_flags_mask_t capturePolicy) override;
         virtual audio_offload_mode_t getOffloadSupport(const audio_offload_info_t& offloadInfo);
-// QTI_BEGIN: 2021-02-03: Audio: audiopolicy: add more conditions for getOffloadSupport.
-        bool isOffloadSupportedInternal(const audio_offload_info_t& offloadInfo);
-// QTI_END: 2021-02-03: Audio: audiopolicy: add more conditions for getOffloadSupport.
 
         virtual bool isDirectOutputSupported(const audio_config_base_t& config,
                                              const audio_attributes_t& attributes);
@@ -547,6 +548,9 @@ public:
         status_t initialize();
 
 protected:
+        void updateRoutingCache();
+        void releaseRoutingCache();
+
         const AudioPolicyConfig& getConfig() const { return *(mConfig.get()); }
 
         // From AudioPolicyManagerObserver
@@ -845,7 +849,7 @@ protected:
          * Must be called before updateDevicesAndOutputs()
          * @param psId strategy id to be considered
          */
-        virtual void checkOutputForStrategy(const product_strategy_t psId);
+        void checkOutputForStrategy(const product_strategy_t psId);
 
         /**
          * @brief checkAudioSourceForStrategy checks if any AudioSource following the same routing
@@ -856,8 +860,6 @@ protected:
          * @param psId strategy id to be considered
          */
         void checkAudioSourceForStrategy(const product_strategy_t psId);
-
-        bool isInvalidationOfMusicStreamNeeded(const audio_attributes_t &attr, uid_t uid);
 
         bool followsSameRouting(uid_t luid, const audio_attributes_t &lAttr,
                                 uid_t ruid, const audio_attributes_t &rAttr) const;
@@ -1015,10 +1017,10 @@ protected:
         DeviceVector selectBestRxSinkDevicesForCall(bool fromCache);
         bool isDeviceOfModule(const sp<DeviceDescriptor>& devDesc, const char *moduleId) const;
 
-        virtual status_t startSource(const sp<SwAudioOutputDescriptor>& outputDesc,
+        status_t startSource(const sp<SwAudioOutputDescriptor>& outputDesc,
                              const sp<TrackClientDescriptor>& client,
                              uint32_t *delayMs);
-        virtual status_t stopSource(const sp<SwAudioOutputDescriptor>& outputDesc,
+        status_t stopSource(const sp<SwAudioOutputDescriptor>& outputDesc,
                             const sp<TrackClientDescriptor>& client,
                             uint32_t delayMs);
 
@@ -1119,7 +1121,18 @@ protected:
         EffectDescriptorCollection mEffects;  // list of registered audio effects
         HwModuleCollection mHwModules; // contains modules that have been loaded successfully
 
+        // latest generation count for audio mix ports, audio device ports or audio patches
         std::atomic<uint32_t> mAudioPortGeneration;
+        // latest generation count for audio mixes: increased when input or output mixes are opened
+        // or closed
+        uint32_t mAudioMixPortGeneration = 1;
+        // latest generation count for audio devices: increased when audio devices are connected or
+        // disconnected
+        uint32_t mAudioDevicePortGeneration = 1;
+        // latest generation count for audio patches: increased when audio patches are created or
+        // released, when audio mixes are opened or closed or when devices are connected or
+        // disconnected.
+        uint32_t mAudioPatchGeneration = 1;
 
         AudioPatchCollection mAudioPatches;
 
@@ -1171,23 +1184,6 @@ protected:
                  std::map<product_strategy_t,
                           sp<PreferredMixerAttributesInfo>>> mPreferredMixerAttrInfos;
 
-        bool isMsdPatch(const audio_patch_handle_t &handle) const;
-
-private:
-        sp<SourceClientDescriptor> startAudioSourceInternal(
-                const struct audio_port_config *source, const audio_attributes_t *attributes,
-                uid_t uid);
-
-        void onNewAudioModulesAvailableInt(DeviceVector *newDevices);
-// QTI_BEGIN: 2021-02-23: Audio: audiopolicy: Add support for voice for DP.
-        void chkDpConnAndAllowedForVoice(audio_devices_t device, audio_policy_dev_state_t state);
-// QTI_END: 2021-02-23: Audio: audiopolicy: Add support for voice for DP.
-
-protected:
-        // Add or remove AC3 DTS encodings based on user preferences.
-        void modifySurroundFormats(const sp<DeviceDescriptor>& devDesc, FormatVector *formatsPtr);
-        void modifySurroundChannelMasks(ChannelMaskSet *channelMasksPtr);
-
         // Support for Multi-Stream Decoder (MSD) module
         sp<DeviceDescriptor> getMsdAudioInDevice() const;
         DeviceVector getMsdAudioOutDevices() const;
@@ -1218,6 +1214,15 @@ protected:
         // Called by setDeviceConnectionState()
         status_t deviceToAudioPort(audio_devices_t deviceType, const char* device_address,
                                    const char* device_name, media::AudioPortFw* aidPort);
+        bool isMsdPatch(const audio_patch_handle_t &handle) const;
+
+private:
+
+        void onNewAudioModulesAvailableInt(DeviceVector *newDevices);
+
+        // Add or remove AC3 DTS encodings based on user preferences.
+        void modifySurroundFormats(const sp<DeviceDescriptor>& devDesc, FormatVector *formatsPtr);
+        void modifySurroundChannelMasks(ChannelMaskSet *channelMasksPtr);
 
         // If any, resolve any "dynamic" fields of the Audio Profiles collection of and IOProfile
         void updateAudioProfiles(const sp<DeviceDescriptor>& devDesc, audio_io_handle_t ioHandle,
@@ -1259,9 +1264,7 @@ protected:
                 bool *isSpatialized,
                 bool *isBitPerfect);
         // internal method to return the output handle for the given device and format
-// QTI_BEGIN: 2019-03-25: Audio: audiopolicy: apm: virtual declaration to override by custom policy.
-        virtual audio_io_handle_t getOutputForDevices(
-// QTI_END: 2019-03-25: Audio: audiopolicy: apm: virtual declaration to override by custom policy.
+        audio_io_handle_t getOutputForDevices(
                 const DeviceVector &devices,
                 audio_session_t session,
                 const audio_attributes_t *attr,
@@ -1361,9 +1364,7 @@ protected:
         status_t setDeviceConnectionStateInt(audio_policy_dev_state_t state,
                                              const android::media::audio::common::AudioPort& port,
                                              audio_format_t encodedFormat, bool deviceSwitch);
-// QTI_BEGIN: 2019-03-25: Audio: audiopolicy: apm: virtual declaration to override by custom policy.
-        virtual status_t setDeviceConnectionStateInt(audio_devices_t deviceType,
-// QTI_END: 2019-03-25: Audio: audiopolicy: apm: virtual declaration to override by custom policy.
+        status_t setDeviceConnectionStateInt(audio_devices_t deviceType,
                                              audio_policy_dev_state_t state,
                                              const char *device_address,
                                              const char *device_name,
@@ -1540,6 +1541,9 @@ protected:
 
         PortHandleVector getClientsForStream(audio_stream_type_t streamType) const;
         void invalidateStreams(StreamTypeVector streams) const;
+        void invalidateStreamsForOutputs(
+                const std::vector<sp<SwAudioOutputDescriptor>>& outputs,
+                const StreamTypeVector& streams) const;
 
         bool checkHapticCompatibilityOnSpatializerOutput(const audio_config_t* config,
                                                          audio_session_t sessionId) const;
@@ -1553,6 +1557,8 @@ protected:
 
         status_t updateMmapPolicyInfos(media::audio::common::AudioMMapPolicyType policyType);
 
+        void updateTelephonyRxOutputDevice(uint32_t delayMs);
+
         // Contains for devices that support absolute volume the audio attributes
         // corresponding to the streams that are driving the volume changes
         std::unordered_map<audio_devices_t, audio_attributes_t> mAbsoluteVolumeDrivingStreams;
@@ -1564,6 +1570,8 @@ protected:
                          media::audio::common::AudioMMapPolicy>> mMmapPolicyByDeviceType;
 
         uid_t enforceUid(uid_t uid);
+
+        std::shared_ptr<AudioRoutingCache> mRoutingCache;
 };
 
-};
+} // namespace android

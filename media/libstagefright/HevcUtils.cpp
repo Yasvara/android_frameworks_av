@@ -78,9 +78,6 @@ status_t HevcParameterSets::addNalUnit(const uint8_t* data, size_t size) {
             }
             err = parsePps(data + 2, size - 2);
             break;
-// QTI_BEGIN: 2023-11-08: Video: libstagefright: Change to handle AUD nal unit type
-        case 35:  // AUD
-// QTI_END: 2023-11-08: Video: libstagefright: Change to handle AUD nal unit type
         case 39:  // Prefix SEI
         case 40:  // Suffix SEI
             // Ignore
@@ -387,8 +384,13 @@ status_t HevcParameterSets::parseSps(const uint8_t* data, size_t size) {
 void HevcParameterSets::FindHEVCDimensions(const sp<ABuffer> &SpsBuffer, int32_t *width, int32_t *height)
 {
     ALOGD("FindHEVCDimensions");
+    if (SpsBuffer->size() < 2) {
+        *width = 0;
+        *height = 0;
+        return;
+    }
     // See Rec. ITU-T H.265 v3 (04/2015) Chapter 7.3.2.2 for reference
-    ABitReader reader(SpsBuffer->data() + 1, SpsBuffer->size() - 1);
+    ABitReader reader(SpsBuffer->data() + 2, SpsBuffer->size() - 2);
     // Skip sps_video_parameter_set_id
     reader.skipBits(4);
     uint8_t maxSubLayersMinus1 = reader.getBitsWithFallback(3, 0);

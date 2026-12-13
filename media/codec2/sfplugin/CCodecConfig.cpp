@@ -14,9 +14,7 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 //#define LOG_NDEBUG 0
-// QTI_END: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 #define LOG_TAG "CCodecConfig"
 
 #include <initializer_list>
@@ -1084,8 +1082,7 @@ void CCodecConfig::initializeStandardParams() {
 
 status_t CCodecConfig::initialize(
         const std::shared_ptr<C2ParamReflector> &reflector,
-        const std::shared_ptr<Codec2Client::Configurable> &configurable,
-        Codec2Client *codec2Client) {
+        const std::shared_ptr<Codec2Client::Configurable> &configurable) {
     C2ComponentDomainSetting domain(C2Component::DOMAIN_OTHER);
     C2ComponentKindSetting kind(C2Component::KIND_OTHER);
 
@@ -1166,23 +1163,7 @@ status_t CCodecConfig::initialize(
         mParamUpdater->supportWholeParam(
                 C2_PARAMKEY_QP_OFFSET_RECTS, C2StreamQpOffsetRects::CORE_INDEX);
     }
-    if (codec2Client) {
-        std::vector<uint32_t> coreIndices;
-        coreIndices.reserve(mParamDescs.size());
-        for (const auto& desc : mParamDescs) {
-            coreIndices.push_back(desc->index().coreIndex());
-        }
-        auto structDescs = codec2Client->describeStructs(coreIndices);
-        if (structDescs.empty() && !coreIndices.empty()) {
-            ALOGD("Batch describeStructs returned no descriptors for %zu indices; "
-                  "falling back to per-index reflection", coreIndices.size());
-            mParamUpdater->addParamDesc(mReflector, mParamDescs);
-        } else {
-            mParamUpdater->addParamDesc(mReflector, mParamDescs, structDescs);
-        }
-    } else {
-        mParamUpdater->addParamDesc(mReflector, mParamDescs);
-    }
+    mParamUpdater->addParamDesc(mReflector, mParamDescs);
 
     // TEMP: add some standard fields even if not reflected
     if (kind.value == C2Component::KIND_ENCODER) {
@@ -1204,6 +1185,15 @@ status_t CCodecConfig::initialize(
             addLocalParam(
                     new C2StreamSurfaceScalingInfo::output(0u, VIDEO_SCALING_MODE_SCALE_TO_FIT),
                     C2_PARAMKEY_SURFACE_SCALING_MODE);
+            if (android::media::codec::provider_->agtm_metadata()) {
+                // Need to register both input and output params as local params
+                // so that both container params and bitstream params are able to go through
+                // CCodecConfig utilities like mapping from sdkParam to C2Param.
+                addLocalParam(C2StreamHdrDynamicMetadataInfo::input::AllocUnique(0u, 0u),
+                              C2_PARAMKEY_INPUT_HDR_DYNAMIC_INFO);
+                addLocalParam(C2StreamHdrDynamicMetadataInfo::output::AllocUnique(0u, 0u),
+                              C2_PARAMKEY_OUTPUT_HDR_DYNAMIC_INFO);
+            }
         } else {
             addLocalParam(new C2StreamColorAspectsInfo::input(0u), C2_PARAMKEY_COLOR_ASPECTS);
 
@@ -1333,7 +1323,11 @@ bool CCodecConfig::updateConfiguration(
         if (p && *p) {
             // Allow unsubscribed vendor parameters to go through --- it may be
             // later handled by the format shaper.
-            if (!p->isVendor() && mSubscribedIndices.count(p->index()) == 0) {
+            // Allow per-frame local params to go through, as the order of
+            // per-frame params might be changed.
+            // mCurrentConfig need to sync to the output frame order.
+            if (!p->isVendor() && mSubscribedIndices.count(p->index()) == 0 &&
+                    !(mLocalParams.count(p->index()) && isPerFrameParam(p.get()))) {
                 ALOGV("updateConfiguration: skipped unsubscribed param %08x", p->index());
                 continue;
             }
@@ -1459,15 +1453,6 @@ sp<AMessage> CCodecConfig::getFormatForDomain(const ReflectedParamUpdater::Dict&
         if (it == mVendorParams.end()) {
             continue;
         }
-// QTI_BEGIN: 2021-08-21: Video: Codec2: don't save some vendor configs in output format
-        if (!input && key.find("vendor.qti-ext-vpp") == 0) {
-            // these vendor params are only used for configuration, no need to be
-            // saved in mOutputFormat. the mOutputFormat(AMessage) has max size
-            // limitation of 64, saving too many items will trigger assertion fail
-            ALOGV("Skip %s", key.c_str());
-            continue;
-        }
-// QTI_END: 2021-08-21: Video: Codec2: don't save some vendor configs in output format
         C2Param::Index index = it->second->index();
         if (mSubscribedIndices.count(index) == 0) {
             continue;
@@ -1663,39 +1648,20 @@ sp<AMessage> CCodecConfig::getFormatForDomain(const ReflectedParamUpdater::Dict&
         }
 
         if (mInputSurface) {
-// QTI_BEGIN: 2022-03-08: Video: codec2: use color info from hal for encoder output
-            bool useDataspace = true;
-            if((mDomain & IS_ENCODER) && (portDomain & IS_OUTPUT)) {
-                int32_t standard,transfer,range;
-                //if get valid color aspect info from hal, use them set output message
-                //if color aspect from hal is invalid, still use dataspace
-                if(msg->findInt32(KEY_COLOR_STANDARD, &standard)
-                        && msg->findInt32(KEY_COLOR_TRANSFER, &transfer)
-                        && msg->findInt32(KEY_COLOR_RANGE, &range)) {
-                    if(standard && transfer && range) {
-                        useDataspace = false;
-                    }
-                }
-// QTI_END: 2022-03-08: Video: codec2: use color info from hal for encoder output
+            android_dataspace dataspace = mInputSurface->getDataspace();
+            ColorUtils::convertDataSpaceToV0(dataspace);
+            int32_t standard;
+            ColorUtils::getColorConfigFromDataSpace(dataspace, &range, &standard, &transfer);
+            if (range != 0) {
+                msg->setInt32(KEY_COLOR_RANGE, range);
             }
-// QTI_BEGIN: 2022-03-08: Video: codec2: use color info from hal for encoder output
-            if(useDataspace) {
-                android_dataspace dataspace = mInputSurface->getDataspace();
-                ColorUtils::convertDataSpaceToV0(dataspace);
-                int32_t standard;
-                ColorUtils::getColorConfigFromDataSpace(dataspace, &range, &standard, &transfer);
-                if (range != 0) {
-                    msg->setInt32(KEY_COLOR_RANGE, range);
-                }
-                if (standard != 0) {
-                    msg->setInt32(KEY_COLOR_STANDARD, standard);
-                }
-                if (transfer != 0) {
-                    msg->setInt32(KEY_COLOR_TRANSFER, transfer);
-                }
-                msg->setInt32("android._dataspace", dataspace);
-// QTI_END: 2022-03-08: Video: codec2: use color info from hal for encoder output
+            if (standard != 0) {
+                msg->setInt32(KEY_COLOR_STANDARD, standard);
             }
+            if (transfer != 0) {
+                msg->setInt32(KEY_COLOR_TRANSFER, transfer);
+            }
+            msg->setInt32("android._dataspace", dataspace);
         }
 
         // HDR static info
@@ -1775,9 +1741,10 @@ sp<AMessage> CCodecConfig::getFormatForDomain(const ReflectedParamUpdater::Dict&
             }
             if (!hdrKey.empty()) {
                 msg->setBuffer(hdrKey.c_str(), data);
-                msg->removeEntryAt(msg->findEntryByName(typeKey.c_str()));
-                msg->removeEntryAt(msg->findEntryByName(dataKey.c_str()));
             }
+            // Remove entry for valid/ invalid hdrKey.
+            msg->removeEntryAt(msg->findEntryByName(typeKey.c_str()));
+            msg->removeEntryAt(msg->findEntryByName(dataKey.c_str()));
         }
     }
 
@@ -2071,11 +2038,14 @@ ReflectedParamUpdater::Dict CCodecConfig::getReflectedFormat(const sp<AMessage>&
             hdrKey = HDR_DYNAMIC_METADATA_TYPE_SMPTE_2094_40;
         }
         if (hdrKey != 0) {
-            for (const std::string &prefix : { C2_PARAMKEY_INPUT_HDR_DYNAMIC_INFO,
-                                            C2_PARAMKEY_OUTPUT_HDR_DYNAMIC_INFO }) {
-                params->setInt32((prefix + ".type").c_str(), hdrKey);
-                params->setBuffer((prefix + ".data").c_str(), hdrDynamicInfo);
-            }
+            // Only map it to input port C2Param as components only accept input params.
+            // If the component supports it, the framework will receive output param.
+            // If the component does not support it, it will be converted to output params
+            // by CCodecBufferChannel and kept as local params.
+            params->setInt32((std::string(C2_PARAMKEY_INPUT_HDR_DYNAMIC_INFO) + ".type").c_str(),
+                             hdrKey);
+            params->setBuffer((std::string(C2_PARAMKEY_INPUT_HDR_DYNAMIC_INFO) + ".data").c_str(),
+                              hdrDynamicInfo);
         }
     }
 
@@ -2364,6 +2334,23 @@ const C2Param *CCodecConfig::getConfigParameterValue(C2Param::Index index) const
     } else {
         return it->second.get();
     }
+}
+
+void CCodecConfig::removeLocalParam(const std::set<C2Param::Index> &indices) {
+    for (C2Param::Index index : indices) {
+        mLocalParams.erase(index);
+        mCurrentConfig.erase(index);
+    }
+}
+
+bool CCodecConfig::isPerFrameParam(C2Param::Index index) const {
+    return (uint32_t)index == C2StreamHdrDynamicMetadataInfo::input::PARAM_TYPE ||
+           (uint32_t)index == C2StreamHdrDynamicMetadataInfo::output::PARAM_TYPE;
+}
+
+bool CCodecConfig::isPerFrameParam(const C2Param *param) const {
+    if (!param) return false;
+    return isPerFrameParam(param->index());
 }
 
 status_t CCodecConfig::subscribeToAllVendorParams(

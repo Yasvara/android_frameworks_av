@@ -1122,13 +1122,9 @@ c2_status_t _setMetadataToGralloc4HandleImpl(
         ColorUtils::convertDataSpaceToV0(dataSpace);
     }
 #else
-// QTI_BEGIN: 2025-09-23: Video: vndk: remove dataspace_v0_partial flag and force enable conversion
-    //if (android::media::codec::provider_->dataspace_v0_partial()) {
-    //    ColorUtils::convertDataSpaceToV0(dataSpace);
-    //}
-    // Todo: WA: Force enable behavior
-    ColorUtils::convertDataSpaceToV0(dataSpace);
-// QTI_END: 2025-09-23: Video: vndk: remove dataspace_v0_partial flag and force enable conversion
+    if (android::media::codec::provider_->dataspace_v0_partial()) {
+        ColorUtils::convertDataSpaceToV0(dataSpace);
+    }
 #endif
     status_t status = mapper.setDataspace(bufferHandle, static_cast<ui::Dataspace>(dataSpace));
     if (status != OK) {
@@ -1208,19 +1204,17 @@ c2_status_t SetMetadataToGralloc4Handle(
         const std::shared_ptr<const C2StreamHdrStaticMetadataInfo::output> &staticInfo,
         const std::shared_ptr<const C2StreamHdrDynamicMetadataInfo::output> &dynamicInfo,
         const C2ConstGraphicBlock &block) {
-    if (android::media::codec::provider_->ahardware_buffer_fetch_bugfix()) {
-        AHardwareBuffer *ahwb = nullptr;
-        std::shared_ptr<const _C2BlockPoolData> poolData =
-                _C2BlockFactory::GetGraphicBlockPoolData(block);
-        if (_C2BlockFactory::GetAHardwareBuffer(poolData, &ahwb) && ahwb) {
-            // AHardwareBuffer_getNativeHandle returns a const handle, but the IMapper
-            // functions take a non-const handle.
-            buffer_handle_t unownedBuffer = const_cast<native_handle_t*>(
-                    AHardwareBuffer_getNativeHandle(ahwb));
-            if (unownedBuffer) {
-                return _setMetadataToGralloc4HandleImpl(
-                        dataSpace, staticInfo, dynamicInfo, unownedBuffer);
-            }
+    AHardwareBuffer *ahwb = nullptr;
+    std::shared_ptr<const _C2BlockPoolData> poolData =
+            _C2BlockFactory::GetGraphicBlockPoolData(block);
+    if (_C2BlockFactory::GetAHardwareBuffer(poolData, &ahwb) && ahwb) {
+        // AHardwareBuffer_getNativeHandle returns a const handle, but the IMapper
+        // functions take a non-const handle.
+        buffer_handle_t unownedBuffer = const_cast<native_handle_t*>(
+                AHardwareBuffer_getNativeHandle(ahwb));
+        if (unownedBuffer) {
+            return _setMetadataToGralloc4HandleImpl(
+                    dataSpace, staticInfo, dynamicInfo, unownedBuffer);
         }
     }
 

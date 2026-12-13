@@ -14,15 +14,11 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 //#define LOG_NDEBUG 0
-// QTI_END: 2022-10-06: Video: Merge "Revert "Dynamic Video Framework Log Enablement"" into t-keystone-qcom-dev
 #define LOG_TAG "MediaCodecList"
 #include <utils/Log.h>
 
 #include <binder/IServiceManager.h>
-
-#include <android_media_codec.h>
 
 #include <android-base/properties.h>
 #include <android-base/no_destructor.h>
@@ -56,10 +52,6 @@
 #include <algorithm>
 #include <regex>
 
-// QTI_BEGIN: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
-#include <stagefright/AVExtensions.h>
-
-// QTI_END: 2018-01-23: Audio: stagefright: Make classes customizable and add AV extensions
 namespace android {
 
 namespace {
@@ -134,8 +126,7 @@ public:
     sp<IMediaCodecList> getLocalInstance() {
         std::unique_lock l(mLocalMutex);
 
-        if (android::media::codec::provider_->in_process_sw_audio_codec_support()
-                && !mBootCompleted) {
+        if (!mBootCompleted) {
             mBootCompleted = base::GetBoolProperty("sys.boot_completed", false);
             if (mLocalInstance != nullptr && mBootCompleted) {
                 ALOGI("Boot completed, will reset local instance.");
@@ -187,8 +178,7 @@ public:
 
     sp<IMediaCodecList> getRemoteInstance() {
         std::unique_lock l(mRemoteMutex);
-        if (android::media::codec::provider_->in_process_sw_audio_codec_support()
-                && !mBootCompletedRemote) {
+        if (!mBootCompletedRemote) {
             mBootCompletedRemote = base::GetBoolProperty("sys.boot_completed", false);
             if (mRemoteInstance != nullptr && mBootCompletedRemote) {
                 ALOGI("Boot completed, will reset remote instance.");

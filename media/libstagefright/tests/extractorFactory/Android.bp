@@ -23,10 +23,9 @@ package {
     default_applicable_licenses: [
         "frameworks_av_media_libstagefright_tests_license",
     ],
+    default_team: "trendy_team_android_media_solutions_playback",
 }
 
-/*
-// TODO (b/168131280) Re-enable this cc_test
 cc_test {
     name: "ExtractorFactoryTest",
     gtest: true,
@@ -42,6 +41,7 @@ cc_test {
         "libutils",
         "libmedia",
         "libbinder",
+        "libbinder_ndk",
         "libcutils",
         "libdl_android",
         "libdatasource",
@@ -58,11 +58,6 @@ cc_test {
     // TODO: (b/150181583)
     compile_multilib: "first",
 
-    cflags: [
-        "-Werror",
-        "-Wall",
-    ],
-
     sanitize: {
         cfi: true,
         misc_undefined: [
@@ -71,4 +66,3 @@ cc_test {
         ],
     },
 }
-*/

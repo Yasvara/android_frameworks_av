@@ -290,6 +290,14 @@ binder::Status Camera2ClientBase<TClientBase>::disconnectImpl() {
 
     ALOGD("Camera %s: Shutting down", TClientBase::mCameraIdStr.c_str());
 
+    // Before detaching the device, cache the info from current open session.
+    // The disconnected check avoids duplication of info and also prevents
+    // deadlock while acquiring service lock in cacheDump.
+    if (!TClientBase::mDisconnected) {
+        ALOGV("Camera %s: start to cacheDump", TClientBase::mCameraIdStr.c_str());
+        Camera2ClientBase::getCameraService()->cacheDump(TClientBase::mCameraIdStr);
+    }
+
     detachDevice();
 
     CameraService::BasicClient::disconnect();
@@ -413,7 +421,8 @@ void Camera2ClientBase<TClientBase>::notifyIdleWithUserTag(
         std::pair<int32_t, int32_t> mostRequestedFpsRange,
         const std::vector<hardware::CameraStreamStats>& streamStats,
         const std::string& userTag, int videoStabilizationMode, bool usedUltraWide,
-        bool usedZoomOverride, int32_t errorState) {
+        bool usedZoomOverride, int32_t errorState,
+        int32_t nightModeIndicator, int32_t aeMode) {
     if (mDeviceActive) {
         status_t res = TClientBase::finishCameraStreamingOps();
         if (res != OK) {
@@ -422,7 +431,8 @@ void Camera2ClientBase<TClientBase>::notifyIdleWithUserTag(
         }
         mCameraServiceProxyWrapper->logIdle(TClientBase::mCameraIdStr,
                 requestCount, resultErrorCount, deviceError, userTag, videoStabilizationMode,
-                usedUltraWide, usedZoomOverride, mostRequestedFpsRange, streamStats, errorState);
+                usedUltraWide, usedZoomOverride, mostRequestedFpsRange, streamStats,
+                errorState, nightModeIndicator, aeMode);
     }
     mDeviceActive = false;
 

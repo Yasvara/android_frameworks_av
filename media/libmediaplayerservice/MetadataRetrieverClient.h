@@ -13,12 +13,6 @@
 ** WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 ** See the License for the specific language governing permissions and
 ** limitations under the License.
-// QTI_BEGIN: 2023-06-21: Video: libmediaplayerservice: Enable perfboost during heif decode
-**
-** Changes from Qualcomm Innovation Center are provided under the following license:
-** Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
-** SPDX-License-Identifier: BSD-3-Clause-Clear
-// QTI_END: 2023-06-21: Video: libmediaplayerservice: Enable perfboost during heif decode
 */
 
 #ifndef ANDROID_MEDIAMETADATARETRIEVERSERVICE_H
@@ -32,9 +26,6 @@
 #include <binder/IMemory.h>
 
 #include <media/MediaMetadataRetrieverInterface.h>
-// QTI_BEGIN: 2023-06-21: Video: libmediaplayerservice: Enable perfboost during heif decode
-#include "mpctl/PerfBoost.h"
-// QTI_END: 2023-06-21: Video: libmediaplayerservice: Enable perfboost during heif decode
 
 
 namespace android {
@@ -85,9 +76,6 @@ private:
 
     // Keep the shared memory copy of album art
     sp<IMemory>                            mAlbumArt;
-// QTI_BEGIN: 2023-06-21: Video: libmediaplayerservice: Enable perfboost during heif decode
-    std::unique_ptr<HeifPerfBoost>         mPerfBoost;
-// QTI_END: 2023-06-21: Video: libmediaplayerservice: Enable perfboost during heif decode
 };
 
 }; // namespace android

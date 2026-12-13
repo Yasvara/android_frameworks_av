@@ -6,10 +6,8 @@ package {
     //   SPDX-license-identifier-Apache-2.0
 }
 
-cc_library_shared {
-    name: "libstagefright_bufferqueue_helper",
-    vendor_available: true,
-
+cc_defaults {
+    name: "libstagefright_bufferqueue-defaults",
     double_loadable: true,
 
     srcs: [
@@ -42,7 +40,6 @@ cc_library_shared {
         "libaconfig_storage_read_api_cc",
         "libbase",
         "libcutils",
-        "libgui",
         "libhidlbase",
         "libhidlmemory",
         "liblog",
@@ -50,22 +47,35 @@ cc_library_shared {
         "libui",
         "libutils",
         "android.hardware.graphics.bufferqueue@1.0",
-        "android.hardware.graphics.bufferqueue@2.0",
     ],
 
     export_shared_lib_headers: [
         "libhidlmemory",
         "libstagefright_foundation",
         "android.hardware.graphics.bufferqueue@1.0",
-        "android.hardware.graphics.bufferqueue@2.0",
     ],
 
     cflags: [
-        "-Werror",
-        "-Wall",
         "-Wno-unused-parameter",
         "-Wno-documentation",
     ],
+
+    sanitize: {
+        misc_undefined: [
+            "signed-integer-overflow",
+            "unsigned-integer-overflow",
+        ],
+        cfi: true,
+    },
+}
+
+cc_library_shared {
+    name: "libstagefright_bufferqueue_helper",
+    defaults: ["libstagefright_bufferqueue-defaults"],
+    vendor_available: true,
+    min_sdk_version: "29",
+
+    shared_libs: ["libgui"],
     target: {
         vendor: {
             exclude_shared_libs: [
@@ -84,12 +94,5 @@ cc_library_shared {
                 "-DNO_BINDER",
             ],
         },
-    },
-    sanitize: {
-        misc_undefined: [
-            "signed-integer-overflow",
-            "unsigned-integer-overflow",
-        ],
-        cfi: true,
     },
 }

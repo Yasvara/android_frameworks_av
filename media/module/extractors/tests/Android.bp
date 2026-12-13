@@ -80,16 +80,10 @@ cc_test {
         "libhidlmemory",
         "libhidlbase",
         "libbase",
-        "libstagefright_omx_utils",
         "server_configurable_flags",
     ],
 
     compile_multilib: "first",
-
-    cflags: [
-        "-Werror",
-        "-Wall",
-    ],
 
     ldflags: [
         "-Wl",

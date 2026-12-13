@@ -89,7 +89,6 @@ cc_defaults {
         "aaudio-aidl-cpp",
         "android.media.audio-aconfig-cc",
         "com.android.media.aaudio-aconfig-cc",
-        "com.android.media.audioserver-aconfig-cc",
         "framework-permission-aidl-cpp",
         "libaaudio_internal_core",
         "libaaudio_internal_fifo",
@@ -98,7 +97,7 @@ cc_defaults {
         "libaudiobase",
         "libnada",
         "libaudioclient_aidl_conversion",
-        "libaudiofoundation",
+        "libaudiofoundation_system",
         "libaudioutils",
         "libbase",
         "libbinder",
@@ -116,7 +115,7 @@ cc_library_static {
     name: "libaaudioservice",
 
     defaults: [
-        "latest_android_media_audio_common_types_cpp_shared",
+        "system_android_media_audio_common_types_cpp_shared",
         "libaaudioservice_dependencies",
     ],
 
@@ -143,14 +142,12 @@ cc_library_static {
     ],
 
     cflags: [
-        "-Wall",
-        "-Werror",
         "-Wno-unused-parameter",
         "-Wthread-safety",
     ],
 
     header_libs: [
-        "libaudiohal_headers",
+        "libaudiohal_headers_system",
     ],
 
     // Hentak: a game with 4D haptics on gets no MMAP (AAudioService::openStream).

@@ -41,18 +41,9 @@
 #include <media/AudioSystem.h>
 #include <media/MediaMetricsItem.h>
 #include <media/TypeConverter.h>
-// QTI_BEGIN: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
-#include <binder/MemoryDealer.h>
-// QTI_END: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
-// QTI_BEGIN: 2018-08-03: Audio: set mTrackOffload for direct pcm output.
-#include "media/AVMediaExtensions.h"
-// QTI_END: 2018-08-03: Audio: set mTrackOffload for direct pcm output.
 
 #define WAIT_PERIOD_MS                  10
 #define WAIT_STREAM_END_TIMEOUT_SEC     120
-// QTI_BEGIN: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
-#define DUMMY_TRACK_SMP_BUF_SIZE        12000
-// QTI_END: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
 
 static const int kMaxLoopCountNotifications = 32;
 static constexpr char kAudioServiceName[] = "audio";
@@ -253,8 +244,7 @@ status_t AudioTrack::getMetrics(mediametrics::Item * &item)
 }
 
 AudioTrack::AudioTrack(const AttributionSourceState& attributionSource)
-    : mClientAttributionSource(attributionSource),
-      mPauseTimeRealUs(0)
+    : mClientAttributionSource(attributionSource)
 {
 }
 
@@ -300,8 +290,6 @@ AudioTrack::AudioTrack(
         const audio_attributes_t* pAttributes,
         bool doNotReconnect,
         float maxRequiredSpeed)
-    :  mPauseTimeRealUs(0),
-      mTrackOffloaded(false)
 {
     mAttributes = AUDIO_ATTRIBUTES_INITIALIZER;
 
@@ -339,24 +327,6 @@ AudioTrack::~AudioTrack()
         .set(AMEDIAMETRICS_PROP_STATUS, (int32_t)mStatus)
         .record();
 
-// QTI_BEGIN: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
-    // To avoid A2DP session stop on remote device during Next/Prev of playback
-    // for split a2dp solution via offload path, create dummy Low latency session
-    // which will ensure session is active
-    if(isOffloadedOrDirect_l() &&
-// QTI_END: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
-// QTI_BEGIN: 2022-10-06: Audio: av: Added dummy track support for Bluetooth BLE
-       ((AudioSystem::getDeviceConnectionState((audio_devices_t)
-         AUDIO_DEVICE_OUT_BLE_HEADSET,"") == AUDIO_POLICY_DEVICE_STATE_AVAILABLE) ||
-        (AudioSystem::getDeviceConnectionState((audio_devices_t)
-        AUDIO_DEVICE_OUT_BLUETOOTH_A2DP,"") == AUDIO_POLICY_DEVICE_STATE_AVAILABLE))) {
-        ALOGD("Creating Dummy track for A2DP/BLE offload session");
-        createDummyAudioSessionForBluetooth();
-// QTI_END: 2022-10-06: Audio: av: Added dummy track support for Bluetooth BLE
-// QTI_BEGIN: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
-    }
-// QTI_END: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
-
     stopAndJoinCallbacks(); // checks mStatus
 
     if (mStatus == NO_ERROR && mAudioTrack != nullptr) {
@@ -377,60 +347,6 @@ AudioTrack::~AudioTrack()
     }
 }
 
-// QTI_BEGIN: 2022-10-06: Audio: av: Added dummy track support for Bluetooth BLE
-void AudioTrack::createDummyAudioSessionForBluetooth() {
-// QTI_END: 2022-10-06: Audio: av: Added dummy track support for Bluetooth BLE
-// QTI_BEGIN: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
-   sp<AudioTrack> dummyTrack;
-
-   // Do not create dummy session if session is paused more than 3 secs
-   if(mPauseTimeRealUs &&
-      ((systemTime(SYSTEM_TIME_MONOTONIC) / 1000ll) - mPauseTimeRealUs) >= 3000000ll)
-      return;
-
-   sp<MemoryDealer> heap;
-   sp<IMemory> iMem;
-   uint8_t* p;
-
-   heap = new MemoryDealer(1024*1024, "AudioTrack Heap Base");
-   iMem = heap->allocate(DUMMY_TRACK_SMP_BUF_SIZE*sizeof(short));
-// QTI_END: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
-   // TODO(b/142073222): Using unsecurePointer() has some associated security pitfalls
-   //       (see declaration for details).
-   //       Either document why it is safe in this case or address the
-   //       issue (e.g. by copying).
-   p = static_cast<uint8_t*>(iMem->unsecurePointer());
-// QTI_BEGIN: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
-   memset(p, '\0', DUMMY_TRACK_SMP_BUF_SIZE*sizeof(short));
-
-// QTI_END: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
-// QTI_BEGIN: 2023-01-11: Audio: av: Adjust createDummyAudioSessionForBluetooth() streamType
-   dummyTrack = new AudioTrack(AUDIO_STREAM_SYSTEM,// stream type
-// QTI_END: 2023-01-11: Audio: av: Adjust createDummyAudioSessionForBluetooth() streamType
-// QTI_BEGIN: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
-                               48000, AUDIO_FORMAT_PCM_16_BIT,
-                               AUDIO_CHANNEL_OUT_STEREO, iMem,
-                               AUDIO_OUTPUT_FLAG_FAST);
-   status_t status = dummyTrack->initCheck();
-   if(status != NO_ERROR) {
-       dummyTrack.clear();
-       ALOGD("Dummry Track Failed for initCheck()");
-       iMem.clear();
-       heap.clear();
-       return;
-   }
-
-   // start play
-   ALOGD("split_a2dp dummy track start success");
-   dummyTrack->start();
-   usleep(10000);
-   dummyTrack->stop();
-   dummyTrack.clear();
-   iMem.clear();
-   heap.clear();
-   ALOGD("split_a2dp dummy track stop completed");
-}
-// QTI_END: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
 void AudioTrack::stopAndJoinCallbacks() {
     // Make sure that callback function exits in the case where
     // it is looping on buffer full condition in obtainBuffer().
@@ -482,11 +398,11 @@ status_t AudioTrack::set(
     pid_t myPid;
     auto uid = aidl2legacy_int32_t_uid_t(attributionSource.uid);
     auto pid = aidl2legacy_int32_t_pid_t(attributionSource.pid);
-    if (!uid.ok()) {
+    if (!uid.has_value()) {
         return logIfErrorAndReturnStatus(
                 BAD_VALUE, StringPrintf("%s: received invalid attribution source uid", __func__));
     }
-    if (!pid.ok()) {
+    if (!pid.has_value()) {
         return logIfErrorAndReturnStatus(
                 BAD_VALUE, StringPrintf("%s: received invalid attribution source pid", __func__));
     }
@@ -612,14 +528,6 @@ status_t AudioTrack::set(
                     BAD_VALUE, StringPrintf("%s: Invalid stream type %d", __func__, streamType));
         }
         mOriginalStreamType = streamType;
-// QTI_BEGIN: 2018-11-08: Audio: AudioTrack: initialize audio attributes properly
-        mAttributes.content_type = AUDIO_CONTENT_TYPE_UNKNOWN;
-        mAttributes.usage = AUDIO_USAGE_UNKNOWN;
-// QTI_END: 2018-11-08: Audio: AudioTrack: initialize audio attributes properly
-        mAttributes.flags = AUDIO_FLAG_NONE;
-// QTI_BEGIN: 2018-11-08: Audio: AudioTrack: initialize audio attributes properly
-        strcpy(mAttributes.tags, "");
-// QTI_END: 2018-11-08: Audio: AudioTrack: initialize audio attributes properly
     } else {
         mOriginalStreamType = AUDIO_STREAM_DEFAULT;
     }
@@ -708,7 +616,7 @@ status_t AudioTrack::set(
     if (uid.value() == -1 || (callingPid != myPid)) {
         auto clientAttributionSourceUid =
                 legacy2aidl_uid_t_int32_t(IPCThreadState::self()->getCallingUid());
-        if (!clientAttributionSourceUid.ok()) {
+        if (!clientAttributionSourceUid.has_value()) {
             return logIfErrorAndReturnStatus(
                     BAD_VALUE,
                     StringPrintf("%s: received invalid client attribution source uid", __func__));
@@ -717,7 +625,7 @@ status_t AudioTrack::set(
     }
     if (pid.value() == (pid_t)-1 || (callingPid != myPid)) {
         auto clientAttributionSourcePid = legacy2aidl_uid_t_int32_t(callingPid);
-        if (!clientAttributionSourcePid.ok()) {
+        if (!clientAttributionSourcePid.has_value()) {
             return logIfErrorAndReturnStatus(
                     BAD_VALUE,
                     StringPrintf("%s: received invalid client attribution source pid", __func__));
@@ -812,9 +720,6 @@ status_t AudioTrack::start()
 
 
     mInUnderrun = true;
-// QTI_BEGIN: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
-    mPauseTimeRealUs = 0;
-// QTI_END: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
 
     State previousState = mState;
     if (previousState == STATE_PAUSED_STOPPING) {
@@ -1119,9 +1024,6 @@ void AudioTrack::pause()
     }
     mProxy->interrupt();
     mAudioTrack->pause();
-// QTI_BEGIN: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
-    mPauseTimeRealUs = systemTime(SYSTEM_TIME_MONOTONIC) / 1000ll;
-// QTI_END: 2018-07-10: Audio: Create dummy track to avoid a2dp suspend
 
     if (isOffloaded_l()) {
         if (mOutput != AUDIO_IO_HANDLE_NONE) {
@@ -1136,47 +1038,102 @@ void AudioTrack::pause()
 
             // TODO: check return code for getRenderPosition.
 
-// QTI_BEGIN: 2014-03-06: Audio: AudioTrack: When paused, return cached playback position
             uint32_t halFrames;
             AudioSystem::getRenderPosition(mOutput, &halFrames, &mPausedPosition);
-// QTI_END: 2014-03-06: Audio: AudioTrack: When paused, return cached playback position
             ALOGV("%s(%d): for offload, cache current position %u",
                     __func__, mPortId, mPausedPosition);
-// QTI_BEGIN: 2014-03-06: Audio: AudioTrack: When paused, return cached playback position
         }
     }
-// QTI_END: 2014-03-06: Audio: AudioTrack: When paused, return cached playback position
+}
+
+void AudioTrack::interrupt() {
+    AutoMutex lock(mLock);
+    if (mProxy) mProxy->interrupt();
 }
 
 status_t AudioTrack::flushFromFrame(
         FlushFromFrameAccuracy accuracy,
         int64_t requestedPosition,
         int64_t* actualFlushedPosition) {
+    if (requestedPosition < 0) {
+        ALOGE("%s, position(%lld) is invalid", __func__, (long long)requestedPosition);
+        return BAD_VALUE;
+    }
+    std::unique_lock ul_entry(mTransferEntryMutex);
+    std::unique_lock ul(mTransferMutex, std::defer_lock);
+
+    AutoMutex lock(mLock);
+
+    // attempt to acquire mTransferMutex, interrupt as needed.
+    if (!ul.try_lock()) {
+        mProxy->interrupt();
+        ALOGV("%s: interrupt", __func__);
+        mLock.unlock();
+        // now reacquire in the correct order.
+        ul.lock();
+        mLock.lock();
+        ALOGV("%s: lock acquired", __func__);
+    }
+    ul_entry.unlock();
+
     if (mAudioTrack == nullptr) {
         return NO_INIT;
     }
-    if (accuracy != FlushFromFrameAccuracy::EXACT &&
-        accuracy != FlushFromFrameAccuracy::BEST_EFFORT) {
-        return BAD_VALUE;
+    if (!audio_is_linear_pcm(mFormat)) {
+        return INVALID_OPERATION;
     }
-    const auto writtenFrameCount = getWrittenFramesCount();
-    if (requestedPosition < 0 || requestedPosition > writtenFrameCount) {
-        return BAD_VALUE;
+    if (mSharedBuffer != 0) {  // not permitted for static tracks.
+        return INVALID_OPERATION;
     }
-    if (requestedPosition == writtenFrameCount) {
-        *actualFlushedPosition = writtenFrameCount;
-        return NO_ERROR;
+    if (mFlags & AUDIO_OUTPUT_FLAG_FAST) {
+        return INVALID_OPERATION;
     }
-    if (accuracy == FlushFromFrameAccuracy::EXACT) {
-        AudioTimestamp timestamp{};
-        if (getTimestamp(timestamp) != OK || requestedPosition < timestamp.mPosition) {
-            return BAD_VALUE;
+
+    const auto clampedRequestedPosition =
+            std::min(requestedPosition, mStreamingFramesWritten);
+    if (requestedPosition != clampedRequestedPosition
+            && accuracy == FlushFromFrameAccuracy::EXACT) return NOT_ENOUGH_DATA;
+
+    /* STATE_ACTIVE, STATE_STOPPED, STATE_PAUSED, STATE_PAUSED_STOPPING,
+       STATE_FLUSHED, STATE_STOPPING, all permitted at this time. */
+
+    media::FlushFromFrameResponse response;
+    int32_t aidlReturn;
+    const int64_t relativeRequestedPosition = clampedRequestedPosition -
+            mStreamingFramesWrittenRestoreOffset;
+    const status_t status = statusTFromBinderStatus(mAudioTrack->flushFromFrame(
+            accuracy, relativeRequestedPosition, &response, &aidlReturn));
+    if (status == OK && aidlReturn == OK) {
+        const int64_t newStreamingFramesWritten =
+                response.actualFlushedPosition + mStreamingFramesWrittenRestoreOffset;
+        const int64_t flushedFrames = clampedRequestedPosition - newStreamingFramesWritten;
+        if (flushedFrames > 0) {
+            mReleased -= (uint32_t)flushedFrames;
+            mFramesWritten = std::max((int64_t)0, mFramesWritten - flushedFrames);
+        } else if (flushedFrames < 0) {
+            // flush failed, we expect no change in the streaming frames written.
+            ALOGW_IF(newStreamingFramesWritten != mStreamingFramesWritten,
+                    "%s: (clampedRequestedPosition:%lld - "
+                    "newStreamingFramesWritten:%lld) == "
+                    "flushedFrames:%lld < 0 (mStreamingFramesWrittenRestoreOffset:%lld "
+                    "mStreamingFramesWritten:%lld)",
+                    __func__, (long long)clampedRequestedPosition,
+                    (long long)newStreamingFramesWritten, (long long)flushedFrames,
+                    (long long)mStreamingFramesWrittenRestoreOffset,
+                    (long long)mStreamingFramesWritten);
         }
+        mStreamingFramesWritten = newStreamingFramesWritten;
+        if (actualFlushedPosition != nullptr) {
+            *actualFlushedPosition = mStreamingFramesWritten;
+        }
+        return OK;
     }
-    // Dummy implementation. Need to call to the HAL.
-    // Currently always return the written frame count as the flushed or suggested position.
-    *actualFlushedPosition = writtenFrameCount;
-    return accuracy == FlushFromFrameAccuracy::EXACT ? BAD_VALUE : NO_ERROR;
+    if (aidlReturn == BAD_VALUE && accuracy == FlushFromFrameAccuracy::EXACT) {
+        // If the server returns BAD_VALUE, it indicates the requested position is not flushable.
+        // In that case, returns NOT_ENOUGH_DATA for throwing IllegalStateException from JNI.
+        aidlReturn = NOT_ENOUGH_DATA;
+    }
+    return status != OK ? status : (status_t)aidlReturn;
 }
 
 status_t AudioTrack::setVolume(float left, float right)
@@ -1313,7 +1270,6 @@ audio_format_t AudioTrack::getHalFormat() const
 
 int64_t AudioTrack::getWrittenFramesCount() const
 {
-    // TODO: b/461686562 - Adjust to the return value of a successful flushFromFrame() call.
     AutoMutex lock(mLock);
     if (mSharedBuffer) return 0; // Static tracks (i.e. with shared buffer) return 0.
     return mStreamingFramesWritten;
@@ -1416,13 +1372,7 @@ status_t AudioTrack::setPlaybackRate(const AudioPlaybackRate &playbackRate)
     if (!isSampleRateSpeedAllowed_l(effectiveRate, effectiveSpeed)) {
         ALOGW("%s(%d) (%f, %f) failed (buffer size)",
                 __func__, mPortId, playbackRate.mSpeed, playbackRate.mPitch);
-// QTI_BEGIN: 2021-05-13: Audio: AudioTrack: Invalidate offloaded track for incompatible buffer size
-        if (!mTrackOffloaded) {
-            return BAD_VALUE;
-        }
-        ALOGD("invalidate track-offloaded track on setPlaybackRate");
-        android_atomic_or(CBLK_INVALID, &mCblk->mFlags);
-// QTI_END: 2021-05-13: Audio: AudioTrack: Invalidate offloaded track for incompatible buffer size
+        return BAD_VALUE;
     }
 
     // Check resampler ratios are within bounds
@@ -1456,14 +1406,6 @@ status_t AudioTrack::setPlaybackRate(const AudioPlaybackRate &playbackRate)
                 AMEDIAMETRICS_PROP_PLAYBACK_PITCH, (double)playbackRateTemp.mPitch)
         .record();
 
-
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-    if (mTrackOffloaded &&
-        !isAudioPlaybackRateEqual(mPlaybackRate, AUDIO_PLAYBACK_RATE_DEFAULT)) {
-        ALOGD("invalidate track-offloaded track on setPlaybackRate");
-        android_atomic_or(CBLK_INVALID, &mCblk->mFlags);
-    }
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
     return NO_ERROR;
 }
 
@@ -1730,12 +1672,10 @@ status_t AudioTrack::getPosition(uint32_t *position)
         if (isOffloaded_l() && ((mState == STATE_PAUSED) || (mState == STATE_PAUSED_STOPPING))) {
             ALOGV("%s(%d): called in paused state, return cached position %u",
                 __func__, mPortId, mPausedPosition);
-// QTI_BEGIN: 2014-03-06: Audio: AudioTrack: When paused, return cached playback position
             *position = mPausedPosition;
             return NO_ERROR;
         }
 
-// QTI_END: 2014-03-06: Audio: AudioTrack: When paused, return cached playback position
         uint32_t dspFrames = 0;
         if (mOutput != AUDIO_IO_HANDLE_NONE) {
             uint32_t halFrames; // actually unused
@@ -1951,10 +1891,8 @@ status_t AudioTrack::createTrack_l()
     }
 
     {
-// QTI_BEGIN: 2016-03-09: Audio: AudioTrack: Use original flags during track recreation
     // mFlags (not mOrigFlags) is modified depending on whether fast request is accepted.
     // After fast request is denied, we will request again if IAudioTrack is re-created.
-// QTI_END: 2016-03-09: Audio: AudioTrack: Use original flags during track recreation
     // Client can only express a preference for FAST.  Server will perform additional tests.
     if (mFlags & AUDIO_OUTPUT_FLAG_FAST) {
         // either of these use cases:
@@ -2009,17 +1947,6 @@ status_t AudioTrack::createTrack_l()
             input.clientInfo.clientTid = mAudioTrackThread->getTid();
         }
     }
-// QTI_BEGIN: 2021-09-13: Audio: frameworks: av: enable deep buffer flag when mPlaybackRate is changed
-
-    // enable the deep buffer flag, whenever mPlaybackRate is not equal to
-    // default
-    if (!isAudioPlaybackRateEqual(mPlaybackRate, AUDIO_PLAYBACK_RATE_DEFAULT)) {
-        mFlags = (audio_output_flags_t)(mFlags | AUDIO_OUTPUT_FLAG_DEEP_BUFFER);
-        ALOGV("%s: mPlaybackRate is changed, request for deep buffer path",
-              __func__);
-    }
-
-// QTI_END: 2021-09-13: Audio: frameworks: av: enable deep buffer flag when mPlaybackRate is changed
     input.sharedBuffer = mSharedBuffer;
     input.notificationsPerBuffer = mNotificationsPerBufferReq;
     input.speed = 1.0;
@@ -2038,7 +1965,7 @@ status_t AudioTrack::createTrack_l()
 
     media::CreateTrackResponse response;
     auto aidlInput = input.toAidl();
-    if (!aidlInput.ok()) {
+    if (!aidlInput.has_value()) {
         return logIfErrorAndReturnStatus(
                 BAD_VALUE, StringPrintf("%s(%d): Could not create track due to invalid input",
                                         __func__, mPortId));
@@ -2048,7 +1975,7 @@ status_t AudioTrack::createTrack_l()
     IAudioFlinger::CreateTrackOutput output{};
     if (status == NO_ERROR) {
         auto trackOutput = IAudioFlinger::CreateTrackOutput::fromAidl(response);
-        if (!trackOutput.ok()) {
+        if (!trackOutput.has_value()) {
             return logIfErrorAndReturnStatus(
                     BAD_VALUE,
                     StringPrintf("%s(%d): Could not create track output due to invalid response",
@@ -2065,9 +1992,6 @@ status_t AudioTrack::createTrack_l()
     }
     ALOG_ASSERT(output.audioTrack != 0);
 
-// QTI_BEGIN: 2018-08-03: Audio: set mTrackOffload for direct pcm output.
-    mTrackOffloaded = AVMediaUtils::get()->AudioTrackIsTrackOffloaded(output.outputId);
-// QTI_END: 2018-08-03: Audio: set mTrackOffload for direct pcm output.
     mFrameCount = output.frameCount;
     mNotificationFramesAct = (uint32_t)output.notificationFrameCount;
     mRoutedDeviceIds = output.selectedDeviceIds;
@@ -2085,6 +2009,7 @@ status_t AudioTrack::createTrack_l()
     mAfFormat = output.afFormat;
     mAfLatency = output.afLatencyMs;
     mAfTrackFlags = output.afTrackFlags;
+    mStreamingFramesWrittenRestoreOffset = mStreamingFramesWritten;
 
     mLatency = mAfLatency + (1000LL * mFrameCount) / mSampleRate;
 
@@ -2095,7 +2020,7 @@ status_t AudioTrack::createTrack_l()
     std::optional<media::SharedFileRegion> sfr;
     output.audioTrack->getCblk(&sfr);
     auto iMemory = aidl2legacy_NullableSharedFileRegion_IMemory(sfr);
-    if (!iMemory.ok() || iMemory.value() == 0) {
+    if (!iMemory.has_value() || iMemory.value() == 0) {
         return logIfErrorAndReturnStatus(
                 FAILED_TRANSACTION,
                 StringPrintf("%s(%d): Could not get control block", __func__, mPortId));
@@ -2437,6 +2362,8 @@ void AudioTrack::releaseBuffer(const Buffer* audioBuffer)
         return;
     }
     mReleased += stepCount;
+    mFramesWritten += stepCount;
+    mStreamingFramesWritten += stepCount;
     mInUnderrun = false;
     mProxyObtainBufferRef->releaseBuffer(&buffer);
     // The extra reference of shared memory and proxy from `obtainBuffer` is not used after
@@ -2465,6 +2392,10 @@ void AudioTrack::restartIfDisabled()
 
 ssize_t AudioTrack::write(const void* buffer, size_t userSize, bool blocking)
 {
+    std::unique_lock ul(mTransferEntryMutex);
+    std::lock_guard lg(mTransferMutex);
+    ul.unlock();
+
     if (mTransfer != TRANSFER_SYNC && mTransfer != TRANSFER_SYNC_NOTIF_CALLBACK) {
         return INVALID_OPERATION;
     }
@@ -2515,10 +2446,6 @@ ssize_t AudioTrack::write(const void* buffer, size_t userSize, bool blocking)
     }
 
     if (written > 0) {
-        const size_t frames = written / mFrameSize;
-        mFramesWritten += frames;
-        mStreamingFramesWritten += frames;
-
         if (mTransfer == TRANSFER_SYNC_NOTIF_CALLBACK) {
             const sp<AudioTrackThread> t = mAudioTrackThread;
             if (t != 0) {
@@ -2822,7 +2749,11 @@ nsecs_t AudioTrack::processAudioBuffer()
         requested = &timeout;
     }
 
-    size_t writtenFrames = 0;
+    std::unique_lock ul_entry(mTransferEntryMutex);
+    std::unique_lock ul(mTransferMutex, std::defer_lock);
+    if (mTransfer != TRANSFER_SYNC_NOTIF_CALLBACK) ul.lock();
+    ul_entry.unlock();
+
     while (mRemainingFrames > 0) {
 
         Buffer audioBuffer;
@@ -2839,11 +2770,6 @@ nsecs_t AudioTrack::processAudioBuffer()
         if (err != NO_ERROR) {
             if (err == TIMED_OUT || err == WOULD_BLOCK || err == -EINTR ||
                     (isOffloaded && (err == DEAD_OBJECT))) {
-                if (writtenFrames > 0) {
-                    AutoMutex lock(mLock);
-                    mFramesWritten += writtenFrames;
-                    mStreamingFramesWritten += writtenFrames;
-                }
                 // FIXME bug 25195759
                 return 1000000;
             }
@@ -2967,7 +2893,6 @@ nsecs_t AudioTrack::processAudioBuffer()
         }
 
         releaseBuffer(&audioBuffer);
-        writtenFrames += releasedFrames;
 
         // FIXME here is where we would repeat EVENT_MORE_DATA again on same advanced buffer
         // if callback doesn't like to accept the full chunk
@@ -2990,11 +2915,6 @@ nsecs_t AudioTrack::processAudioBuffer()
         }
 #endif
 
-    }
-    if (writtenFrames > 0) {
-        AutoMutex lock(mLock);
-        mFramesWritten += writtenFrames;
-        mStreamingFramesWritten += writtenFrames;
     }
     mRemainingFrames = notificationFrames;
     mRetryOnPartialBuffer = true;
@@ -3026,25 +2946,13 @@ status_t AudioTrack::restoreTrack_l(const char *from, bool forceRestore)
     ++mSequence;
 
     if (!forceRestore &&
-        (isOffloadedOrDirect_l() || mDoNotReconnect ||
-        (mOrigFlags & AUDIO_OUTPUT_FLAG_DIRECT) != 0)) {
+        (isOffloadedOrDirect_l() || mDoNotReconnect)) {
         // FIXME re-creation of offloaded and direct tracks is not yet implemented;
         // Disabled since (1) timestamp correction is not implemented for non-PCM and
         // (2) We pre-empt existing direct tracks on resource constraint, so these tracks
         // shouldn't reconnect.
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-
-        // Tear down sink only for non-internal invalidation.
-        // Since new track could again have invalidation on setPlayback rate causing
-        // continuous creation and tear down.
-        if (!mTrackOffloaded ||
-              isAudioPlaybackRateEqual(mPlaybackRate, AUDIO_PLAYBACK_RATE_DEFAULT)) {
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
-            result = DEAD_OBJECT;
-            return result;
-// QTI_BEGIN: 2018-03-22: Audio: add support to enable track offload using direct output
-        }
-// QTI_END: 2018-03-22: Audio: add support to enable track offload using direct output
+        result = DEAD_OBJECT;
+        return result;
     }
 
     // Save so we can return count since creation.
@@ -3070,10 +2978,8 @@ status_t AudioTrack::restoreTrack_l(const char *from, bool forceRestore)
     const uint32_t RETRY_DELAY_US = 150000;
     int retries = INITIAL_RETRIES;
 retry:
-// QTI_BEGIN: 2016-03-09: Audio: AudioTrack: Use original flags during track recreation
     mFlags = mOrigFlags;
 
-// QTI_END: 2016-03-09: Audio: AudioTrack: Use original flags during track recreation
     // If a new IAudioTrack is successfully created, createTrack_l() will modify the
     // following member variables: mAudioTrack, mCblkMemory and mCblk.
     // It will also delete the strong references on previous IAudioTrack and IMemory.
@@ -3372,13 +3278,13 @@ status_t AudioTrack::getTimestamp_l(AudioTimestamp& timestamp)
     // To avoid a race, read the presented frames first.  This ensures that presented <= consumed.
 
     status_t status;
-    if (isOffloadedOrDirect_l()) {
+    if (isAfTrackOffloadedOrDirect_l()) {
         // use Binder to get timestamp
         media::AudioTimestampInternal ts;
         mAudioTrack->getTimestamp(&ts, &status);
         if (status == OK) {
             auto legacyTs = aidl2legacy_AudioTimestampInternal_AudioTimestamp(ts);
-            if (!legacyTs.ok()) {
+            if (!legacyTs.has_value()) {
                 return logIfErrorAndReturnStatus(
                         BAD_VALUE, StringPrintf("%s: received invalid audio timestamp", __func__));
             }
@@ -3489,7 +3395,7 @@ status_t AudioTrack::getTimestamp_l(AudioTimestamp& timestamp)
         ALOGV_IF(status != WOULD_BLOCK, "%s(%d): getTimestamp error:%#x", __func__, mPortId, status);
         return status;
     }
-    if (isOffloadedOrDirect_l()) {
+    if (isAfTrackOffloadedOrDirect_l()) {
         if (isOffloaded_l() && (mState == STATE_PAUSED || mState == STATE_PAUSED_STOPPING)) {
             // use cached paused position in case another offloaded track is running.
             timestamp.mPosition = mPausedPosition;

@@ -212,7 +212,6 @@ int C2SyncVariables::unlock() {
             mLock.compare_exchange_strong(old, FUTEX_LOCKED_CONTENDED);
             // this is always true here so we return immediately
             if (old) {
-                // if the lock was unlocked (again) we are done (?)
                 return 0;
             }
         }
