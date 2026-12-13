@@ -165,7 +165,7 @@ cc_defaults {
         "libaudioprocessing",
         "libaudioutils",
         "libbinder",
-        "android.hardware.vibrator-V4-ndk", // Hentak envelope to the vibrator HAL
+        "android.hardware.vibrator-V5-ndk", // Hentak envelope to the vibrator HAL
         "vendor.yasvara.hentak-V1-ndk", // Hentak's learned tagger in the same HAL
         "libbinder_ndk",
         "libcutils",

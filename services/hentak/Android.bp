@@ -16,7 +16,7 @@ cc_library_static {
     export_include_dirs: ["include"],
     whole_static_libs: ["libhentak_rs"],
     shared_libs: [
-        "android.hardware.vibrator-V4-ndk",
+        "android.hardware.vibrator-V5-ndk",
         "vendor.yasvara.hentak-V1-ndk",
         "libbinder",
         "libbinder_ndk",
