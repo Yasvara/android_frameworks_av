@@ -153,10 +153,6 @@ public:
             SystemCameraKind kind) override;
     virtual void        onNewProviderRegistered() override;
 
-    virtual bool hasActiveClients() const override {
-        return mActiveClientCount.load(std::memory_order_acquire) > 0;
-    }
-
     /////////////////////////////////////////////////////////////////////
     // ICameraService
     // IMPORTANT: All binder calls that deal with logicalCameraId should use
@@ -1442,10 +1438,6 @@ private:
      */
     void updateOpenCloseStatus(const std::string& cameraId, bool open,
             const std::string& packageName, bool sharedMode);
-
-    // Online, shared, and offline camera clients. Lock-free so the vendor
-    // provider idle stop can run without taking mServiceLock.
-    std::atomic<int32_t> mActiveClientCount{0};
 
     // flashlight control
     sp<CameraFlashlight> mFlashlight;

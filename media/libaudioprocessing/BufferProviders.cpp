@@ -28,6 +28,7 @@
 #include <media/audiohal/EffectsFactoryHalInterface.h>
 #include <media/AudioResamplerPublic.h>
 #include <media/BufferProviders.h>
+#include "audioprocessing_rs.h"
 #include <system/audio_effects/effect_downmix.h>
 #include <utils/Log.h>
 
@@ -411,7 +412,18 @@ ReformatBufferProvider::ReformatBufferProvider(int32_t channelCount,
 
 void ReformatBufferProvider::copyFrames(void *dst, const void *src, size_t frames)
 {
-    memcpy_by_audio_format(dst, mOutputFormat, src, mInputFormat, frames * mChannelCount);
+    const size_t samples = frames * mChannelCount;
+    if (mInputFormat == AUDIO_FORMAT_PCM_16_BIT && mOutputFormat == AUDIO_FORMAT_PCM_FLOAT) {
+        ap_rs_convert_i16_to_f32(static_cast<float*>(dst), static_cast<const int16_t*>(src), samples);
+    } else if (mInputFormat == AUDIO_FORMAT_PCM_FLOAT && mOutputFormat == AUDIO_FORMAT_PCM_16_BIT) {
+        ap_rs_convert_f32_to_i16(static_cast<int16_t*>(dst), static_cast<const float*>(src), samples);
+    } else if (mInputFormat == AUDIO_FORMAT_PCM_32_BIT && mOutputFormat == AUDIO_FORMAT_PCM_FLOAT) {
+        ap_rs_convert_i32_to_f32(static_cast<float*>(dst), static_cast<const int32_t*>(src), samples);
+    } else if (mInputFormat == AUDIO_FORMAT_PCM_FLOAT && mOutputFormat == AUDIO_FORMAT_PCM_32_BIT) {
+        ap_rs_convert_f32_to_i32(static_cast<int32_t*>(dst), static_cast<const float*>(src), samples);
+    } else {
+        memcpy_by_audio_format(dst, mOutputFormat, src, mInputFormat, samples);
+    }
 }
 
 ClampFloatBufferProvider::ClampFloatBufferProvider(int32_t channelCount, size_t bufferFrameCount) :
@@ -426,9 +438,11 @@ ClampFloatBufferProvider::ClampFloatBufferProvider(int32_t channelCount, size_t 
 
 void ClampFloatBufferProvider::copyFrames(void *dst, const void *src, size_t frames)
 {
-    memcpy_to_float_from_float_with_clamping((float*)dst, (const float*)src,
-                                             frames * mChannelCount,
-                                             FLOAT_NOMINAL_RANGE_HEADROOM);
+    const size_t samples = frames * mChannelCount;
+    if (dst != src) {
+        memcpy(dst, src, samples * sizeof(float));
+    }
+    ap_rs_clamp_f32_inplace(static_cast<float*>(dst), samples, FLOAT_NOMINAL_RANGE_HEADROOM);
 }
 
 TimestretchBufferProvider::TimestretchBufferProvider(int32_t channelCount,

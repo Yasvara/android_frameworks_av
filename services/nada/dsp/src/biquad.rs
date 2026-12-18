@@ -312,15 +312,43 @@ impl Biquad {
     #[inline]
     pub fn run(&mut self, x: &mut [Frame]) {
         let Coef { b0, b1, b2, a1, a2 } = self.c;
-        let (mut s1, mut s2) = (self.s1, self.s2);
-        for f in x.iter_mut() {
-            let y = [b0 * f[0] + s1[0], b0 * f[1] + s1[1]];
-            s1 = [b1 * f[0] - a1 * y[0] + s2[0], b1 * f[1] - a1 * y[1] + s2[1]];
-            s2 = [b2 * f[0] - a2 * y[0], b2 * f[1] - a2 * y[1]];
-            *f = y;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::*;
+            // SAFETY: `Frame` is `[f64; 2]`, layout-compatible with NEON `float64x2_t`.
+            unsafe {
+                let vb0 = vdupq_n_f64(b0);
+                let vb1 = vdupq_n_f64(b1);
+                let vb2 = vdupq_n_f64(b2);
+                let va1 = vdupq_n_f64(a1);
+                let va2 = vdupq_n_f64(a2);
+                let mut vs1 = vld1q_f64(self.s1.as_ptr());
+                let mut vs2 = vld1q_f64(self.s2.as_ptr());
+                let mut ptr = x.as_mut_ptr() as *mut f64;
+                for _ in 0..x.len() {
+                    let vx = vld1q_f64(ptr);
+                    let vy = vfmaq_f64(vs1, vx, vb0);
+                    vs1 = vfmsq_f64(vfmaq_f64(vs2, vx, vb1), vy, va1);
+                    vs2 = vfmsq_f64(vmulq_f64(vx, vb2), vy, va2);
+                    vst1q_f64(ptr, vy);
+                    ptr = ptr.add(2);
+                }
+                vst1q_f64(self.s1.as_mut_ptr(), vs1);
+                vst1q_f64(self.s2.as_mut_ptr(), vs2);
+            }
         }
-        self.s1 = s1;
-        self.s2 = s2;
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            let (mut s1, mut s2) = (self.s1, self.s2);
+            for f in x.iter_mut() {
+                let y = [b0 * f[0] + s1[0], b0 * f[1] + s1[1]];
+                s1 = [b1 * f[0] - a1 * y[0] + s2[0], b1 * f[1] - a1 * y[1] + s2[1]];
+                s2 = [b2 * f[0] - a2 * y[0], b2 * f[1] - a2 * y[1]];
+                *f = y;
+            }
+            self.s1 = s1;
+            self.s2 = s2;
+        }
     }
 
     #[inline]

@@ -367,6 +367,160 @@ pub fn dot12_f64(w: &[f64; 12], h: &[f64; 12]) -> f64 {
     }
 }
 
+/// Scalar variable-length `f64` dot product.
+#[inline]
+pub fn dot_f64_scalar(a: &[f64], b: &[f64]) -> f64 {
+    let mut acc = 0.0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        acc += x * y;
+    }
+    acc
+}
+
+/// Variable-length `f64` dot product for Hann gain-smoothing FIR (NEON `f64x2` x2 unrolled on aarch64).
+#[inline]
+pub fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        let chunks4 = n / 4;
+        let mut acc = 0.0f64;
+        if chunks4 > 0 {
+            // SAFETY: `chunks4 * 4 <= n <= a.len()` and `<= b.len()`.
+            unsafe {
+                let mut ap = a.as_ptr();
+                let mut bp = b.as_ptr();
+                let mut acc0 = vdupq_n_f64(0.0);
+                let mut acc1 = vdupq_n_f64(0.0);
+                for _ in 0..chunks4 {
+                    acc0 = vfmaq_f64(acc0, vld1q_f64(ap), vld1q_f64(bp));
+                    acc1 = vfmaq_f64(acc1, vld1q_f64(ap.add(2)), vld1q_f64(bp.add(2)));
+                    ap = ap.add(4);
+                    bp = bp.add(4);
+                }
+                acc = vaddvq_f64(vaddq_f64(acc0, acc1));
+            }
+        }
+        acc + dot_f64_scalar(&a[chunks4 * 4..n], &b[chunks4 * 4..n])
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        dot_f64_scalar(&a[..n], &b[..n])
+    }
+}
+
+/// Scalar multiply-accumulate `dst[i] += src[i] * gain` on `f64`.
+#[inline]
+pub fn mix_add_f64_scalar(dst: &mut [f64], src: &[f64], gain: f64) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += s * gain;
+    }
+}
+
+/// Multiply-accumulate `dst[i] += src[i] * gain` on `f64` (NEON `f64x2` x2 unrolled on aarch64).
+#[inline]
+pub fn mix_add_f64(dst: &mut [f64], src: &[f64], gain: f64) {
+    let n = dst.len().min(src.len());
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        let chunks4 = n / 4;
+        if chunks4 > 0 {
+            // SAFETY: `chunks4 * 4 <= n <= dst.len()` and `<= src.len()`; non-aliasing slices.
+            unsafe {
+                let vg = vdupq_n_f64(gain);
+                let mut dp = dst.as_mut_ptr();
+                let mut sp = src.as_ptr();
+                for _ in 0..chunks4 {
+                    let vd0 = vld1q_f64(dp);
+                    let vd1 = vld1q_f64(dp.add(2));
+                    let vs0 = vld1q_f64(sp);
+                    let vs1 = vld1q_f64(sp.add(2));
+                    vst1q_f64(dp, vfmaq_f64(vd0, vs0, vg));
+                    vst1q_f64(dp.add(2), vfmaq_f64(vd1, vs1, vg));
+                    dp = dp.add(4);
+                    sp = sp.add(4);
+                }
+            }
+        }
+        mix_add_f64_scalar(&mut dst[chunks4 * 4..n], &src[chunks4 * 4..n], gain);
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        mix_add_f64_scalar(&mut dst[..n], &src[..n], gain);
+    }
+}
+
+/// Scalar complex multiply-accumulate: `ar += xr*hr - xi*hi`, `ai += xr*hi + xi*hr`.
+#[inline]
+pub fn complex_mac_f64_scalar(
+    ar: &mut [f64],
+    ai: &mut [f64],
+    xr: &[f64],
+    xi: &[f64],
+    hr: &[f64],
+    hi: &[f64],
+) {
+    let n = ar.len().min(ai.len()).min(xr.len()).min(xi.len()).min(hr.len()).min(hi.len());
+    for b in 0..n {
+        ar[b] += xr[b] * hr[b] - xi[b] * hi[b];
+        ai[b] += xr[b] * hi[b] + xi[b] * hr[b];
+    }
+}
+
+/// Complex multiply-accumulate over `f64` spectral bins (NEON `f64x2` FMA on aarch64).
+#[inline]
+pub fn complex_mac_f64(
+    ar: &mut [f64],
+    ai: &mut [f64],
+    xr: &[f64],
+    xi: &[f64],
+    hr: &[f64],
+    hi: &[f64],
+) {
+    let n = ar.len().min(ai.len()).min(xr.len()).min(xi.len()).min(hr.len()).min(hi.len());
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        let chunks = n / 2;
+        if chunks > 0 {
+            // SAFETY: `chunks * 2 <= n`, all 6 slices have at least `n` elements and `ar`/`ai` do not alias inputs.
+            unsafe {
+                let mut arp = ar.as_mut_ptr();
+                let mut aip = ai.as_mut_ptr();
+                let mut xrp = xr.as_ptr();
+                let mut xip = xi.as_ptr();
+                let mut hrp = hr.as_ptr();
+                let mut hip = hi.as_ptr();
+                for _ in 0..chunks {
+                    let vxr = vld1q_f64(xrp);
+                    let vxi = vld1q_f64(xip);
+                    let vhr = vld1q_f64(hrp);
+                    let vhi = vld1q_f64(hip);
+                    let mut var = vld1q_f64(arp);
+                    let mut vai = vld1q_f64(aip);
+                    var = vfmaq_f64(var, vxr, vhr);
+                    var = vfmsq_f64(var, vxi, vhi);
+                    vai = vfmaq_f64(vai, vxr, vhi);
+                    vai = vfmaq_f64(vai, vxi, vhr);
+                    vst1q_f64(arp, var);
+                    vst1q_f64(aip, vai);
+                    arp = arp.add(2);
+                    aip = aip.add(2);
+                    xrp = xrp.add(2);
+                    xip = xip.add(2);
+                    hrp = hrp.add(2);
+                    hip = hip.add(2);
+                }
+            }
+        }
+        let off = chunks * 2;
+        complex_mac_f64_scalar(&mut ar[off..n], &mut ai[off..n], &xr[off..n], &xi[off..n], &hr[off..n], &hi[off..n]);
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        complex_mac_f64_scalar(&mut ar[..n], &mut ai[..n], &xr[..n], &xi[..n], &hr[..n], &hi[..n]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

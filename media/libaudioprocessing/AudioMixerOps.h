@@ -20,6 +20,8 @@
 #include <audio_utils/channels.h>
 #include <audio_utils/primitives.h>
 #include <system/audio.h>
+#include <type_traits>
+#include "audioprocessing_rs.h"
 
 namespace android {
 
@@ -482,6 +484,33 @@ inline void volumeRampMulti(TO* out, size_t frameCount,
             vola[0] += volainc;
         } while (--frameCount);
     } else {
+        if constexpr (std::is_same_v<TO, float> && std::is_same_v<TI, float>
+                && std::is_same_v<TV, float> && NCHAN == 2
+                && (MIXTYPE == MIXTYPE_MULTI || MIXTYPE == MIXTYPE_MULTI_SAVEONLY)) {
+            ap_rs_mix_f32_vol_ramp_stereo(out, in, frameCount,
+                    vol[0], vol[1], volinc[0], volinc[1], MIXTYPE == MIXTYPE_MULTI);
+            vol[0] += volinc[0] * frameCount;
+            vol[1] += volinc[1] * frameCount;
+            return;
+        }
+        if constexpr (std::is_same_v<TO, int32_t> && std::is_same_v<TI, int16_t>
+                && std::is_same_v<TV, int32_t> && NCHAN == 2
+                && (MIXTYPE == MIXTYPE_MULTI || MIXTYPE == MIXTYPE_MULTI_SAVEONLY)) {
+            ap_rs_mix_i16_to_i32_ramp_stereo(out, in, frameCount,
+                    vol[0], vol[1], volinc[0], volinc[1], MIXTYPE == MIXTYPE_MULTI);
+            vol[0] += volinc[0] * frameCount;
+            vol[1] += volinc[1] * frameCount;
+            return;
+        }
+        if constexpr (std::is_same_v<TO, int16_t> && std::is_same_v<TI, int16_t>
+                && std::is_same_v<TV, int32_t> && NCHAN == 2
+                && (MIXTYPE == MIXTYPE_MULTI || MIXTYPE == MIXTYPE_MULTI_SAVEONLY)) {
+            ap_rs_mix_i16_to_i16_ramp_stereo(out, in, frameCount,
+                    vol[0], vol[1], volinc[0], volinc[1], MIXTYPE == MIXTYPE_MULTI);
+            vol[0] += volinc[0] * frameCount;
+            vol[1] += volinc[1] * frameCount;
+            return;
+        }
         do {
             if constexpr (MIXTYPE == MIXTYPE_MULTI) {
                 static_assert(NCHAN <= 2);
@@ -569,6 +598,27 @@ inline void volumeMulti(TO* out, size_t frameCount,
             *aux++ += MixMul<TA, TA, TAV>(auxaccum, vola);
         } while (--frameCount);
     } else {
+        if constexpr (std::is_same_v<TO, float> && std::is_same_v<TI, float>
+                && std::is_same_v<TV, float> && NCHAN == 2
+                && (MIXTYPE == MIXTYPE_MULTI || MIXTYPE == MIXTYPE_MULTI_SAVEONLY)) {
+            ap_rs_mix_f32_vol_stereo(out, in, frameCount, vol[0], vol[1],
+                    MIXTYPE == MIXTYPE_MULTI);
+            return;
+        }
+        if constexpr (std::is_same_v<TO, int32_t> && std::is_same_v<TI, int16_t>
+                && std::is_same_v<TV, int16_t> && NCHAN == 2
+                && (MIXTYPE == MIXTYPE_MULTI || MIXTYPE == MIXTYPE_MULTI_SAVEONLY)) {
+            ap_rs_mix_i16_to_i32_vol_stereo(out, in, frameCount, vol[0], vol[1],
+                    MIXTYPE == MIXTYPE_MULTI);
+            return;
+        }
+        if constexpr (std::is_same_v<TO, int16_t> && std::is_same_v<TI, int16_t>
+                && std::is_same_v<TV, int16_t> && NCHAN == 2
+                && (MIXTYPE == MIXTYPE_MULTI || MIXTYPE == MIXTYPE_MULTI_SAVEONLY)) {
+            ap_rs_mix_i16_to_i16_vol_stereo(out, in, frameCount, vol[0], vol[1],
+                    MIXTYPE == MIXTYPE_MULTI);
+            return;
+        }
         do {
             // ALOGD("Mixtype:%d NCHAN:%d", MIXTYPE, NCHAN);
             if constexpr (MIXTYPE == MIXTYPE_MULTI) {

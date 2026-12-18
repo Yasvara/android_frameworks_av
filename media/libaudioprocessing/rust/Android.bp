@@ -1,0 +1,28 @@
+package {
+    default_applicable_licenses: ["frameworks_av_license"],
+}
+
+rust_ffi_static {
+    name: "libaudioprocessing_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "audioprocessing_rs",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    include_dirs: ["include"],
+    vendor_available: true,
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    visibility: [
+        "//frameworks/av/media/libaudioprocessing:__subpackages__",
+    ],
+}
+
+rust_test_host {
+    name: "libaudioprocessing_rs_test",
+    crate_name: "audioprocessing_rs",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    test_suites: ["general-tests"],
+}

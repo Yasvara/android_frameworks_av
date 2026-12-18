@@ -266,11 +266,7 @@ impl Stage for LookLimiter {
             } else {
                 // Convolve the last `ramp` values (oldest at `self.rpos`) with symmetric Hann weights.
                 let slice = &self.ring[self.rpos..self.rpos + ramp];
-                let mut acc = 0.0;
-                for (&s, &w) in slice.iter().zip(self.hann.iter()) {
-                    acc += s * w;
-                }
-                acc.min(1.0)
+                crate::simd::dot_f64(slice, &self.hann).min(1.0)
             };
             low = low.min(g);
             let d = std::mem::replace(&mut self.delay[self.dpos], v);

@@ -77,21 +77,38 @@ namespace {
 const bool kEnableLazyHal(property_get_bool("ro.camera.enableLazyHal", false));
 const std::string kExternalProviderName = "external/0";
 const std::string kVirtualProviderName = "virtual/0";
-const std::string kVendorLazyProviderName =
-        "android.hardware.camera.provider.ICameraProvider/vendor_qti/0";
+
 } // anonymous namespace
 
-bool CameraProviderManager::isVendorLazyStopProvider(const std::string& providerName) {
-    return providerName == kVendorLazyProviderName;
-}
-
-bool CameraProviderManager::ProviderInfo::isVendorLazyStop() const {
-    return CameraProviderManager::isVendorLazyStopProvider(mProviderName);
-}
-
-bool CameraProviderManager::hasActiveProviderRefs() const {
-    std::lock_guard<std::mutex> lock(mProviderInterfaceMapLock);
-    return !mCameraProviderByCameraId.empty() || !mTorchProviderByCameraId.empty();
+// Wakes a lazy AIDL camera provider without holding mInterfaceMutex across slow
+// AServiceManager_waitForService() / CamX cold-start IPC so UI-thread metadata queries
+// (getCameraIdList, getCameraCharacteristics, getCameraInfo, hasFlashUnit) never stall.
+status_t CameraProviderManager::ensureLazyAidlProviderReady(
+        std::unique_lock<std::mutex>& lock,
+        const sp<CameraProviderManager::ProviderInfo>& parentProvider,
+        std::shared_ptr<aidl::android::hardware::camera::provider::ICameraProvider>* keepAlive) {
+    if (parentProvider == nullptr ||
+        parentProvider->getIPCTransport() != IPCTransport::AIDL) {
+        return OK;
+    }
+    sp<AidlProviderInfo> aidlProvider =
+            static_cast<AidlProviderInfo*>(parentProvider.get());
+    if (!aidlProvider->isLazyHal()) {
+        return OK;
+    }
+    auto active = aidlProvider->getReadyProviderInterface();
+    if (active != nullptr) {
+        *keepAlive = std::move(active);
+        return OK;
+    }
+    lock.unlock();
+    auto provider = aidlProvider->startProviderInterface();
+    lock.lock();
+    if (provider == nullptr) {
+        return DEAD_OBJECT;
+    }
+    *keepAlive = std::move(provider);
+    return OK;
 }
 
 bool CameraProviderManager::hasTorchRef(const std::string& cameraId) const {
@@ -247,19 +264,7 @@ status_t CameraProviderManager::tryToAddAidlProvidersLocked() {
                     __FUNCTION__);
             return res;
         }
-        status_t addRes = addAidlProviderLocked(aidlServiceName);
-        if (addRes != OK && isVendorLazyStopProvider(aidlServiceName)) {
-            // Provider tidak lagi di class hal: pancing start sekali saat boot agar
-            // onServiceRegistration() mengisi cache karakteristik lalu berhenti saat idle.
-            ALOGI("%s: Bootstrapping lazy vendor camera provider %s",
-                  __FUNCTION__, aidlServiceName.c_str());
-            std::thread([name = aidlServiceName]() {
-                AIBinder* binder = AServiceManager_waitForService(name.c_str());
-                if (binder != nullptr) {
-                    AIBinder_decStrong(binder);
-                }
-            }).detach();
-        }
+        addAidlProviderLocked(aidlServiceName);
     }
     return OK;
 }
@@ -316,16 +321,6 @@ std::pair<int, int> CameraProviderManager::getCameraCount() const {
         }
     }
     return std::make_pair(systemCameraCount, publicCameraCount);
-}
-
-bool CameraProviderManager::hasProvider(const std::string& providerName) const {
-    std::lock_guard<std::mutex> lock(mInterfaceMutex);
-    for (const auto& provider : mProviders) {
-        if (provider->mProviderName == providerName && !provider->mDevices.empty()) {
-            return true;
-        }
-    }
-    return false;
 }
 
 std::vector<std::string> CameraProviderManager::getCameraDeviceIds(std::unordered_map<
@@ -503,8 +498,19 @@ status_t CameraProviderManager::getCameraInfo(const std::string &id,
 status_t CameraProviderManager::isSessionConfigurationSupported(const std::string& id,
         const SessionConfiguration &configuration, bool overrideForPerfClass,
         bool checkSessionParams, bool *status /*out*/) const {
-    std::lock_guard<std::mutex> lock(mInterfaceMutex);
+    std::unique_lock<std::mutex> lock(mInterfaceMutex);
     auto deviceInfo = findDeviceInfoLocked(id);
+    if (deviceInfo == nullptr) {
+        return NAME_NOT_FOUND;
+    }
+
+    std::shared_ptr<aidl::android::hardware::camera::provider::ICameraProvider> providerKeepAlive;
+    status_t wakeRes = ensureLazyAidlProviderReady(
+            lock, deviceInfo->mParentProvider.promote(), &providerKeepAlive);
+    if (wakeRes != OK) {
+        return wakeRes;
+    }
+    deviceInfo = findDeviceInfoLocked(id);
     if (deviceInfo == nullptr) {
         return NAME_NOT_FOUND;
     }
@@ -529,8 +535,19 @@ status_t  CameraProviderManager::createDefaultRequest(const std::string& cameraI
         return BAD_VALUE;
     }
 
-    std::lock_guard<std::mutex> lock(mInterfaceMutex);
+    std::unique_lock<std::mutex> lock(mInterfaceMutex);
     auto deviceInfo = findDeviceInfoLocked(cameraId);
+    if (deviceInfo == nullptr) {
+        return NAME_NOT_FOUND;
+    }
+
+    std::shared_ptr<aidl::android::hardware::camera::provider::ICameraProvider> providerKeepAlive;
+    status_t wakeRes = ensureLazyAidlProviderReady(
+            lock, deviceInfo->mParentProvider.promote(), &providerKeepAlive);
+    if (wakeRes != OK) {
+        return wakeRes;
+    }
+    deviceInfo = findDeviceInfoLocked(cameraId);
     if (deviceInfo == nullptr) {
         return NAME_NOT_FOUND;
     }
@@ -555,8 +572,19 @@ status_t CameraProviderManager::getSessionCharacteristics(
         const std::string& id, const SessionConfiguration& configuration, bool overrideForPerfClass,
         const CameraCompatibilityInfo& compatInfo,
         CameraMetadata* sessionCharacteristics /*out*/) const {
-    std::lock_guard<std::mutex> lock(mInterfaceMutex);
+    std::unique_lock<std::mutex> lock(mInterfaceMutex);
     auto deviceInfo = findDeviceInfoLocked(id);
+    if (deviceInfo == nullptr) {
+        return NAME_NOT_FOUND;
+    }
+
+    std::shared_ptr<aidl::android::hardware::camera::provider::ICameraProvider> providerKeepAlive;
+    status_t wakeRes = ensureLazyAidlProviderReady(
+            lock, deviceInfo->mParentProvider.promote(), &providerKeepAlive);
+    if (wakeRes != OK) {
+        return wakeRes;
+    }
+    deviceInfo = findDeviceInfoLocked(id);
     if (deviceInfo == nullptr) {
         return NAME_NOT_FOUND;
     }
@@ -640,12 +668,23 @@ status_t CameraProviderManager::getTorchStrengthLevel(const std::string &id,
 
 status_t CameraProviderManager::turnOnTorchWithStrengthLevel(const std::string &id,
         int32_t torchStrength) {
-    std::lock_guard<std::mutex> lock(mInterfaceMutex);
+    std::unique_lock<std::mutex> lock(mInterfaceMutex);
 
     auto deviceInfo = findDeviceInfoLocked(id);
     if (deviceInfo == nullptr) return NAME_NOT_FOUND;
 
     sp<ProviderInfo> parentProvider = deviceInfo->mParentProvider.promote();
+    if (parentProvider == nullptr) {
+        return DEAD_OBJECT;
+    }
+    std::shared_ptr<aidl::android::hardware::camera::provider::ICameraProvider> providerKeepAlive;
+    status_t wakeRes = ensureLazyAidlProviderReady(lock, parentProvider, &providerKeepAlive);
+    if (wakeRes != OK) {
+        return wakeRes;
+    }
+    deviceInfo = findDeviceInfoLocked(id);
+    if (deviceInfo == nullptr) return NAME_NOT_FOUND;
+    parentProvider = deviceInfo->mParentProvider.promote();
     if (parentProvider == nullptr) {
         return DEAD_OBJECT;
     }
@@ -727,7 +766,7 @@ status_t CameraProviderManager::setTorchModeT(sp<ProviderInfo> &parentProvider,
 }
 
 status_t CameraProviderManager::setTorchMode(const std::string &id, bool enabled) {
-    std::lock_guard<std::mutex> lock(mInterfaceMutex);
+    std::unique_lock<std::mutex> lock(mInterfaceMutex);
 
     auto deviceInfo = findDeviceInfoLocked(id);
     if (deviceInfo == nullptr) return NAME_NOT_FOUND;
@@ -737,14 +776,26 @@ status_t CameraProviderManager::setTorchMode(const std::string &id, bool enabled
         return DEAD_OBJECT;
     }
 
-    // Jika senter sudah OFF dan vendor provider sedang berhenti, jangan bangunkan HAL.
+    // If torch is already OFF and lazy provider is inactive, avoid waking the HAL.
     if (!enabled && parentProvider->getIPCTransport() == IPCTransport::AIDL) {
         auto* aidlProvider = static_cast<AidlProviderInfo*>(parentProvider.get());
-        if (aidlProvider->isVendorLazyStop() &&
+        if (aidlProvider->isLazyHal() &&
             !hasTorchRef(deviceInfo->mId) &&
             !aidlProvider->isProviderInterfaceActive()) {
             return OK;
         }
+    }
+
+    std::shared_ptr<aidl::android::hardware::camera::provider::ICameraProvider> providerKeepAlive;
+    status_t wakeRes = ensureLazyAidlProviderReady(lock, parentProvider, &providerKeepAlive);
+    if (wakeRes != OK) {
+        return wakeRes;
+    }
+    deviceInfo = findDeviceInfoLocked(id);
+    if (deviceInfo == nullptr) return NAME_NOT_FOUND;
+    parentProvider = deviceInfo->mParentProvider.promote();
+    if (parentProvider == nullptr) {
+        return DEAD_OBJECT;
     }
 
     std::shared_ptr<HalCameraProvider> halCameraProvider = nullptr;
@@ -863,38 +914,52 @@ status_t CameraProviderManager::openAidlSession(const std::string &id,
         /*out*/
         std::shared_ptr<aidl::android::hardware::camera::device::ICameraDeviceSession> *session) {
 
-    std::lock_guard<std::mutex> lock(mInterfaceMutex);
+    std::unique_lock<std::mutex> lock(mInterfaceMutex);
 
     auto deviceInfo = findDeviceInfoLocked(id);
     if (deviceInfo == nullptr) return NAME_NOT_FOUND;
 
-    auto *aidlDeviceInfo3 = static_cast<AidlProviderInfo::AidlDeviceInfo3*>(deviceInfo);
     sp<ProviderInfo> parentProvider = deviceInfo->mParentProvider.promote();
     if (parentProvider == nullptr) {
         return DEAD_OBJECT;
     }
-    auto provider =
-            static_cast<AidlProviderInfo *>(parentProvider.get())->startProviderInterface();
+
+    std::shared_ptr<aidl::android::hardware::camera::provider::ICameraProvider> providerKeepAlive;
+    status_t wakeRes = ensureLazyAidlProviderReady(lock, parentProvider, &providerKeepAlive);
+    if (wakeRes != OK) {
+        return wakeRes;
+    }
+
+    deviceInfo = findDeviceInfoLocked(id);
+    if (deviceInfo == nullptr) return NAME_NOT_FOUND;
+
+    auto *aidlDeviceInfo3 = static_cast<AidlProviderInfo::AidlDeviceInfo3*>(deviceInfo);
+    parentProvider = deviceInfo->mParentProvider.promote();
+    if (parentProvider == nullptr) {
+        return DEAD_OBJECT;
+    }
+    auto provider = providerKeepAlive != nullptr
+            ? providerKeepAlive
+            : static_cast<AidlProviderInfo *>(parentProvider.get())->startProviderInterface();
     if (provider == nullptr) {
         return DEAD_OBJECT;
     }
     std::shared_ptr<HalCameraProvider> halCameraProvider =
             std::make_shared<AidlHalCameraProvider>(provider, provider->descriptor);
-    saveRef(DeviceMode::CAMERA, id, halCameraProvider);
 
     auto interface = aidlDeviceInfo3->startDeviceInterface();
     if (interface == nullptr) {
-        removeRef(DeviceMode::CAMERA, id);
         return DEAD_OBJECT;
     }
 
+    lock.unlock();
     auto ret = interface->open(callback, session);
     if (!ret.isOk()) {
-        removeRef(DeviceMode::CAMERA, id);
         ALOGE("%s: Transaction error opening a session for camera device %s: %s",
                 __FUNCTION__, id.c_str(), ret.getMessage());
         return AidlProviderInfo::mapToStatusT(ret);
     }
+    saveRef(DeviceMode::CAMERA, id, halCameraProvider);
     return OK;
 }
 
@@ -905,38 +970,52 @@ status_t CameraProviderManager::openAidlInjectionSession(const std::string &id,
         std::shared_ptr<
                 aidl::android::hardware::camera::device::ICameraInjectionSession> *session) {
 
-    std::lock_guard<std::mutex> lock(mInterfaceMutex);
+    std::unique_lock<std::mutex> lock(mInterfaceMutex);
 
     auto deviceInfo = findDeviceInfoLocked(id);
     if (deviceInfo == nullptr) return NAME_NOT_FOUND;
 
-    auto *aidlDeviceInfo3 = static_cast<AidlProviderInfo::AidlDeviceInfo3*>(deviceInfo);
     sp<ProviderInfo> parentProvider = deviceInfo->mParentProvider.promote();
     if (parentProvider == nullptr) {
         return DEAD_OBJECT;
     }
-    auto provider =
-            static_cast<AidlProviderInfo *>(parentProvider.get())->startProviderInterface();
+
+    std::shared_ptr<aidl::android::hardware::camera::provider::ICameraProvider> providerKeepAlive;
+    status_t wakeRes = ensureLazyAidlProviderReady(lock, parentProvider, &providerKeepAlive);
+    if (wakeRes != OK) {
+        return wakeRes;
+    }
+
+    deviceInfo = findDeviceInfoLocked(id);
+    if (deviceInfo == nullptr) return NAME_NOT_FOUND;
+
+    auto *aidlDeviceInfo3 = static_cast<AidlProviderInfo::AidlDeviceInfo3*>(deviceInfo);
+    parentProvider = deviceInfo->mParentProvider.promote();
+    if (parentProvider == nullptr) {
+        return DEAD_OBJECT;
+    }
+    auto provider = providerKeepAlive != nullptr
+            ? providerKeepAlive
+            : static_cast<AidlProviderInfo *>(parentProvider.get())->startProviderInterface();
     if (provider == nullptr) {
         return DEAD_OBJECT;
     }
     std::shared_ptr<HalCameraProvider> halCameraProvider =
             std::make_shared<AidlHalCameraProvider>(provider, provider->descriptor);
-    saveRef(DeviceMode::CAMERA, id, halCameraProvider);
 
     auto interface = aidlDeviceInfo3->startDeviceInterface();
     if (interface == nullptr) {
-        removeRef(DeviceMode::CAMERA, id, /*quiet*/ true);
         return DEAD_OBJECT;
     }
 
+    lock.unlock();
     auto ret = interface->openInjectionSession(callback, session);
     if (!ret.isOk()) {
-        removeRef(DeviceMode::CAMERA, id);
         ALOGE("%s: Transaction error opening a session for camera device %s: %s",
                 __FUNCTION__, id.c_str(), ret.getMessage());
         return DEAD_OBJECT;
     }
+    saveRef(DeviceMode::CAMERA, id, halCameraProvider);
     return OK;
 }
 
@@ -989,66 +1068,58 @@ status_t CameraProviderManager::openHidlSession(const std::string &id,
 
 void CameraProviderManager::saveRef(DeviceMode usageType, const std::string &cameraId,
         std::shared_ptr<HalCameraProvider> provider) {
-    sp<AidlProviderInfo> lazyProvider;
-    {
-        std::lock_guard<std::mutex> lock(mProviderInterfaceMapLock);
-        lazyProvider = mVendorLazyProvider.promote();
-        if (!kEnableLazyHal && lazyProvider == nullptr) {
-            return;
-        }
-        ALOGV("Saving camera provider %s for camera device %s", provider->mDescriptor.c_str(),
-                  cameraId.c_str());
-        std::unordered_map<std::string, std::shared_ptr<HalCameraProvider>> *primaryMap,
-                *alternateMap;
-        if (usageType == DeviceMode::TORCH) {
-            primaryMap = &mTorchProviderByCameraId;
-            alternateMap = &mCameraProviderByCameraId;
-        } else {
-            primaryMap = &mCameraProviderByCameraId;
-            alternateMap = &mTorchProviderByCameraId;
-        }
+    if (!kEnableLazyHal) {
+        return;
+    }
+    ALOGV("Saving camera provider %s for camera device %s", provider->mDescriptor.c_str(),
+              cameraId.c_str());
+    std::lock_guard<std::mutex> lock(mProviderInterfaceMapLock);
+    std::unordered_map<std::string, std::shared_ptr<HalCameraProvider>> *primaryMap, *alternateMap;
+    if (usageType == DeviceMode::TORCH) {
+        primaryMap = &mTorchProviderByCameraId;
+        alternateMap = &mCameraProviderByCameraId;
+    } else {
+        primaryMap = &mCameraProviderByCameraId;
+        alternateMap = &mTorchProviderByCameraId;
+    }
 
-        (*primaryMap)[cameraId] = provider;
-        auto search = alternateMap->find(cameraId);
-        if (search != alternateMap->end()) {
-            ALOGW("%s: Camera device %s is using both torch mode and camera mode simultaneously.",
-                    __FUNCTION__, cameraId.c_str());
-        }
+    (*primaryMap)[cameraId] = provider;
+    auto search = alternateMap->find(cameraId);
+    if (search != alternateMap->end()) {
+        ALOGW("%s: Camera device %s is using both torch mode and camera mode simultaneously. "
+                "That should not be possible", __FUNCTION__, cameraId.c_str());
     }
-    if (lazyProvider != nullptr) {
-        lazyProvider->cancelIdleStop();
-    }
+    ALOGV("%s: Camera device %s connected", __FUNCTION__, cameraId.c_str());
 }
 
 void CameraProviderManager::removeRef(DeviceMode usageType, const std::string &cameraId,
         bool quiet) {
-    sp<AidlProviderInfo> lazyProvider;
-    bool shouldScheduleStop = false;
-    {
-        std::lock_guard<std::mutex> lock(mProviderInterfaceMapLock);
-        lazyProvider = mVendorLazyProvider.promote();
-        if (!kEnableLazyHal && lazyProvider == nullptr) {
-            return;
-        }
-        ALOGV("Removing camera device %s", cameraId.c_str());
-        auto* providerMap = (usageType == DeviceMode::TORCH)
-                ? &mTorchProviderByCameraId
-                : &mCameraProviderByCameraId;
-        auto search = providerMap->find(cameraId);
-        if (search != providerMap->end()) {
-            providerMap->erase(search);
-            IPCThreadState::self()->flushCommands();
-        } else if (!quiet) {
-            ALOGE("%s: Asked to remove reference for camera %s, but no reference to it was found.",
-                    __FUNCTION__, cameraId.c_str());
-        }
-        shouldScheduleStop =
-                (lazyProvider != nullptr) &&
-                mCameraProviderByCameraId.empty() &&
-                mTorchProviderByCameraId.empty();
+    if (!kEnableLazyHal) {
+        return;
     }
-    if (shouldScheduleStop) {
-        lazyProvider->scheduleIdleStop();
+    ALOGV("Removing camera device %s", cameraId.c_str());
+    std::unordered_map<std::string, std::shared_ptr<HalCameraProvider>> *providerMap;
+    if (usageType == DeviceMode::TORCH) {
+        providerMap = &mTorchProviderByCameraId;
+    } else {
+        providerMap = &mCameraProviderByCameraId;
+    }
+    std::lock_guard<std::mutex> lock(mProviderInterfaceMapLock);
+    auto search = providerMap->find(cameraId);
+    if (search != providerMap->end()) {
+        // Drop the reference to this ICameraProvider. This is safe to do immediately (without an
+        // added delay) because hwservicemanager guarantees to hold the reference for at least five
+        // more seconds.  We depend on this behavior so that if the provider is unreferenced and
+        // then referenced again quickly, we do not let the HAL exit and then need to immediately
+        // restart it. An example when this could happen is switching from a front-facing to a
+        // rear-facing camera. If the HAL were to exit during the camera switch, the camera could
+        // appear janky to the user.
+        providerMap->erase(search);
+        IPCThreadState::self()->flushCommands();
+    } else if (!quiet) {
+        ALOGE("%s: Asked to remove reference for camera %s, but no reference to it was found. This "
+                "could mean removeRef was called twice for the same camera ID.", __FUNCTION__,
+                cameraId.c_str());
     }
 }
 
@@ -2587,9 +2658,6 @@ status_t CameraProviderManager::addAidlProviderLocked(const std::string& newProv
             // Do not add new instances for lazy HAL external provider or aidl
             // binders previously seen.
             if (preexisting || providerInfo->isExternalLazyHAL()) {
-                if (providerInfo->getIPCTransport() == IPCTransport::AIDL) {
-                    static_cast<AidlProviderInfo*>(providerInfo.get())->onServiceReregistered();
-                }
                 return ALREADY_EXISTS;
             } else {
                 ALOGW("%s: The new provider instance will get initialized immediately after the"
@@ -2611,10 +2679,6 @@ status_t CameraProviderManager::addAidlProviderLocked(const std::string& newProv
         mAidlProviderWithBinders.emplace(newProvider);
     }
 
-    if (isVendorLazyStopProvider(providerNameUsed)) {
-        std::lock_guard<std::mutex> lock(mProviderInterfaceMapLock);
-        mVendorLazyProvider = providerInfo;
-    }
     mProviders.push_back(providerInfo);
     mProviderInstanceId++;
 
@@ -2998,10 +3062,12 @@ status_t CameraProviderManager::ProviderInfo::cameraDeviceStatusChangeLocked(
     } else if (newStatus == CameraDeviceStatus::NOT_PRESENT) {
         removeDevice(cameraId);
     } else if (isExternalLazyHAL() ||
-               (isVendorLazyStop() &&
+               (kEnableLazyHal &&
                 oldStatus == CameraDeviceStatus::PRESENT &&
                 newStatus == CameraDeviceStatus::PRESENT)) {
-        // Jangan timpa NOT_AVAILABLE di CameraService saat lazy HAL restart
+        // Do not notify CameraService for PRESENT->PRESENT (lazy HAL restart)
+        // because NOT_AVAILABLE is set on CameraService::connect and a PRESENT
+        // notif. would overwrite it
         return BAD_VALUE;
     }
 
@@ -3678,8 +3744,20 @@ CameraProviderManager::getConcurrentCameraIds() const {
 }
 
 status_t CameraProviderManager::warmUp(const std::string &id) {
-    std::lock_guard<std::mutex> lock(mInterfaceMutex);
+    std::unique_lock<std::mutex> lock(mInterfaceMutex);
     auto deviceInfo = findDeviceInfoLocked(id);
+    if (deviceInfo == nullptr) {
+        return NAME_NOT_FOUND;
+    }
+
+    std::shared_ptr<aidl::android::hardware::camera::provider::ICameraProvider> providerKeepAlive;
+    status_t wakeRes = ensureLazyAidlProviderReady(
+            lock, deviceInfo->mParentProvider.promote(), &providerKeepAlive);
+    if (wakeRes != OK) {
+        return wakeRes;
+    }
+
+    deviceInfo = findDeviceInfoLocked(id);
     if (deviceInfo != nullptr) {
         return deviceInfo->warmUp();
     }
@@ -3714,17 +3792,43 @@ status_t CameraProviderManager::isConcurrentSessionConfigurationSupported(
         const std::vector<CameraIdAndSessionConfiguration> &cameraIdsAndSessionConfigs,
         const std::set<std::string>& perfClassPrimaryCameraIds,
         int targetSdkVersion, bool *isSupported) {
-    std::lock_guard<std::mutex> lock(mInterfaceMutex);
+    std::unique_lock<std::mutex> lock(mInterfaceMutex);
     // Check if all the devices are a subset of devices advertised by the
     // same provider through getConcurrentStreamingCameraIds()
     // TODO: we should also do a findDeviceInfoLocked here ?
+    sp<ProviderInfo> targetProvider;
     for (auto &provider : mProviders) {
         if (checkIfSetContainsAll(cameraIdsAndSessionConfigs,
                 provider->getConcurrentCameraIdCombinations())) {
-            return provider->isConcurrentSessionConfigurationSupported(
-                    cameraIdsAndSessionConfigs, perfClassPrimaryCameraIds, targetSdkVersion,
-                    isSupported);
+            targetProvider = provider;
+            break;
         }
+    }
+    if (targetProvider != nullptr) {
+        std::shared_ptr<aidl::android::hardware::camera::provider::ICameraProvider>
+                providerKeepAlive;
+        status_t wakeRes = ensureLazyAidlProviderReady(lock, targetProvider, &providerKeepAlive);
+        if (wakeRes != OK) {
+            *isSupported = false;
+            return wakeRes;
+        }
+        // Re-validate provider membership and combinations after lock was dropped during wake.
+        bool stillValid = false;
+        for (auto &provider : mProviders) {
+            if (provider == targetProvider
+                    && checkIfSetContainsAll(cameraIdsAndSessionConfigs,
+                            provider->getConcurrentCameraIdCombinations())) {
+                stillValid = true;
+                break;
+            }
+        }
+        if (!stillValid) {
+            *isSupported = false;
+            return INVALID_OPERATION;
+        }
+        return targetProvider->isConcurrentSessionConfigurationSupported(
+                cameraIdsAndSessionConfigs, perfClassPrimaryCameraIds, targetSdkVersion,
+                isSupported);
     }
     *isSupported = false;
     //The set of camera devices were not found

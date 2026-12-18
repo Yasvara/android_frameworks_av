@@ -179,9 +179,7 @@ impl Convolver {
             let ov = &mut self.ov[path.o];
             let src = &self.cur1[path.i][p..p + c];
             for (s, &v) in src.iter().enumerate() {
-                for (d, h) in ov[s..s + P1].iter_mut().zip(path.head.iter()) {
-                    *d += v * h;
-                }
+                crate::simd::mix_add_f64(&mut ov[s..s + P1], &path.head, v);
             }
         }
         for (s, f) in x.iter_mut().enumerate() {
@@ -291,12 +289,7 @@ impl Convolver {
 fn mac(ar: &mut [R], ai: &mut [R], x: &[R], h: &[R], bins: usize) {
     let (xr, xi) = x.split_at(bins);
     let (hr, hi) = h.split_at(bins);
-    let (ar, ai) = (&mut ar[..bins], &mut ai[..bins]);
-    let (xr, xi, hr, hi) = (&xr[..bins], &xi[..bins], &hr[..bins], &hi[..bins]);
-    for b in 0..bins {
-        ar[b] += xr[b] * hr[b] - xi[b] * hi[b];
-        ai[b] += xr[b] * hi[b] + xi[b] * hr[b];
-    }
+    crate::simd::complex_mac_f64(&mut ar[..bins], &mut ai[..bins], &xr[..bins], &xi[..bins], &hr[..bins], &hi[..bins]);
 }
 
 // Half spectrum (p + 1 bins) to the full conjugate-symmetric one of length 2p.

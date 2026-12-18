@@ -33,7 +33,9 @@
 #include "AudioResamplerFirProcessNeon.h"
 #include "AudioResamplerFirProcessSSE.h"
 #include "AudioResamplerFirGen.h" // requires math.h
+#include <type_traits>
 #include "AudioResamplerDyn.h"
+#include "audioprocessing_rs.h"
 
 //#define DEBUG_RESAMPLER
 
@@ -279,8 +281,20 @@ void AudioResamplerDyn<TC, TI, TO>::createKaiserFir(Constants &c,
             computeWindowedSincMinimumPassbandValue(stopBandAtten);
     attenuation *= attenuation;
 
-    // design filter
-    firKaiserGen(coefs, phases, halfLength, stopBandAtten, fcr, attenuation);
+    // design filter (Rust Kaiser polyphase FIR generator, with C++ fallback on error)
+    if constexpr (std::is_same_v<TC, float>) {
+        if (ap_rs_fir_gen_f32(
+                    coefs, phases, halfLength, stopBandAtten, fcr, attenuation, false) != 0) {
+            firKaiserGen(coefs, phases, halfLength, stopBandAtten, fcr, attenuation);
+        }
+    } else if constexpr (std::is_same_v<TC, int16_t>) {
+        if (ap_rs_fir_gen_i16(
+                    coefs, phases, halfLength, stopBandAtten, fcr, attenuation, false) != 0) {
+            firKaiserGen(coefs, phases, halfLength, stopBandAtten, fcr, attenuation);
+        }
+    } else {
+        firKaiserGen(coefs, phases, halfLength, stopBandAtten, fcr, attenuation);
+    }
 
     // update the design criteria
     mNormalizedCutoffFrequency = fcr;
@@ -720,11 +734,23 @@ size_t AudioResamplerDyn<TC, TI, TO>::resample(TO* out, size_t outFrameCount,
             //        "  phaseFraction:%u  phaseWrapLimit:%u",
             //        inFrameCount, outputIndex, outFrameCount, phaseFraction, phaseWrapLimit);
             ALOG_ASSERT(phaseFraction < phaseWrapLimit);
-            fir<CHANNELS, LOCKED, STRIDE>(
-                    &out[outputIndex],
-                    phaseFraction, phaseWrapLimit,
-                    coefShift, halfNumCoefs, coefs,
-                    impulse, volumeSimd);
+            if constexpr (std::is_same_v<TC, float> && std::is_same_v<TI, float>
+                    && std::is_same_v<TO, float>) {
+                fir_process_f32_frame(impulse, halfNumCoefs, phaseWrapLimit,
+                        phaseFraction, coefShift, coefs, &out[outputIndex],
+                        volumeSimd[0], volumeSimd[1], CHANNELS, !LOCKED);
+            } else if constexpr (std::is_same_v<TC, int16_t> && std::is_same_v<TI, int16_t>
+                    && std::is_same_v<TO, int32_t> && (CHANNELS == 1 || CHANNELS == 2)) {
+                ap_rs_fir_frame_i16(&out[outputIndex], impulse, coefs, halfNumCoefs,
+                        phaseFraction, phaseWrapLimit, coefShift, CHANNELS,
+                        volumeSimd[0], volumeSimd[1], !LOCKED);
+            } else {
+                fir<CHANNELS, LOCKED, STRIDE>(
+                        &out[outputIndex],
+                        phaseFraction, phaseWrapLimit,
+                        coefShift, halfNumCoefs, coefs,
+                        impulse, volumeSimd);
+            }
 
             outputIndex += OUTPUT_CHANNELS;
 

@@ -19,20 +19,18 @@
 
 #include "common/CameraProviderManager.h"
 
+#include <atomic>
+#include <mutex>
+
 #include <aidl/android/hardware/camera/common/Status.h>
 #include <aidl/android/hardware/camera/provider/BnCameraProviderCallback.h>
 #include <aidl/android/hardware/camera/device/ICameraDevice.h>
-
-#include <chrono>
-#include <condition_variable>
-#include <mutex>
-#include <thread>
 
 namespace android {
 
 struct AidlProviderInfo : public CameraProviderManager::ProviderInfo {
     // Current overall Android device physical status
-    int64_t mDeviceState;
+    std::atomic<int64_t> mDeviceState{0};
 
     // This pointer is used to keep a reference to the ICameraProvider that was last accessed.
     std::weak_ptr<aidl::android::hardware::camera::provider::ICameraProvider> mActiveInterface;
@@ -43,14 +41,11 @@ struct AidlProviderInfo : public CameraProviderManager::ProviderInfo {
             const std::string &providerName,
             const std::string &providerInstance,
             CameraProviderManager *manager);
-    virtual ~AidlProviderInfo() override;
 
     bool isLazyHal() const;
     bool isProviderInterfaceActive() const;
-    bool shouldIgnoreBinderDeath();
-    void scheduleIdleStop();
-    void cancelIdleStop();
-    void onServiceReregistered();
+    std::shared_ptr<aidl::android::hardware::camera::provider::ICameraProvider>
+    getReadyProviderInterface() const;
 
     static status_t mapToStatusT(const ndk::ScopedAStatus& s);
 
@@ -73,7 +68,7 @@ struct AidlProviderInfo : public CameraProviderManager::ProviderInfo {
 
     virtual bool successfullyStartedProviderInterface() override;
 
-    virtual int64_t getDeviceState() override { return mDeviceState; };
+    virtual int64_t getDeviceState() override { return mDeviceState.load(); };
 
     /**
      * Query the camera provider for concurrent stream configuration support
@@ -182,30 +177,21 @@ struct AidlProviderInfo : public CameraProviderManager::ProviderInfo {
         std::vector<aidl::android::hardware::camera::provider::CameraIdAndStreamCombination>
                 *halCameraIdsAndStreamCombinations,
         bool *earlyExit);
-    enum class IdleStopState {
-        RUNNING,
-        STOPPING,
-        STOPPED,
-    };
-
-    void startIdleStopWorker();
-    void idleStopLoop();
-    void performIdleStop();
-
-    mutable std::mutex mStopMutex;
-    std::condition_variable mStopCv;
-    std::thread mIdleStopThread;
-    IdleStopState mStopState = IdleStopState::RUNNING;
-    bool mCallbacksRegistered = false;
-    bool mStopScheduled = false;
-    bool mShutdown = false;
-    std::chrono::steady_clock::time_point mStopDeadline;
 
     std::shared_ptr<AidlProviderCallbacks> mCallbacks = nullptr;
     struct AIBinderCookie {
         wp<AidlProviderInfo> providerInfo;
+        uint64_t registrationToken = 0;
     };
     ndk::ScopedAIBinder_DeathRecipient mDeathRecipient;
+
+    // Guards mActiveInterface, mRegisteredToken, and mNextRegistrationToken.
+    mutable std::mutex mActiveInterfaceMutex;
+    // Serializes lazy provider cold-starts and registration without holding mInterfaceMutex.
+    std::mutex mProviderStartMutex;
+    // Monotonic token identifying the binder registration that completed setup.
+    uint64_t mRegisteredToken = 0;
+    uint64_t mNextRegistrationToken = 1;
 
     // Estimate based on the camera framework modification on camera
     // characteristics:

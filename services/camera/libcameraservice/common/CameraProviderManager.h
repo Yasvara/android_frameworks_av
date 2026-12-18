@@ -49,8 +49,6 @@
 
 namespace android {
 
-struct AidlProviderInfo;
-
 using hardware::camera2::utils::CameraIdAndSessionConfiguration;
 
 enum class CameraDeviceStatus : uint32_t {
@@ -225,7 +223,6 @@ public:
         virtual void onTorchStatusChanged(const std::string &cameraId,
                 TorchModeStatus newStatus) = 0;
         virtual void onNewProviderRegistered() = 0;
-        virtual bool hasActiveClients() const { return false; }
     };
 
     /**
@@ -255,13 +252,6 @@ public:
      * This value may change dynamically as cameras are added or removed.
      */
     std::pair<int, int> getCameraCount() const;
-
-    /**
-     * True once the named provider has published at least one camera device.
-     * providerName is the full interface instance, such as
-     * "android.hardware.camera.provider.ICameraProvider/vendor_qti/0".
-     */
-    bool hasProvider(const std::string& providerName) const;
 
     /**
      * Upon the function return, if unavailablePhysicalIds is not nullptr, it
@@ -446,8 +436,6 @@ public:
      */
     void removeRef(DeviceMode usageType, const std::string &cameraId, bool quiet = false);
 
-    static bool isVendorLazyStopProvider(const std::string& providerName);
-    bool hasActiveProviderRefs() const;
     bool hasTorchRef(const std::string& cameraId) const;
 
     /**
@@ -559,11 +547,13 @@ private:
     std::unordered_map<std::string, std::shared_ptr<HalCameraProvider>>
             mTorchProviderByCameraId;
 
-    // Protected by mProviderInterfaceMapLock
-    wp<AidlProviderInfo> mVendorLazyProvider;
-
     // Lock for accessing mCameraProviderByCameraId and mTorchProviderByCameraId
     mutable std::mutex mProviderInterfaceMapLock;
+    struct ProviderInfo;
+    static status_t ensureLazyAidlProviderReady(
+            std::unique_lock<std::mutex>& lock,
+            const sp<ProviderInfo>& parentProvider,
+            std::shared_ptr<aidl::android::hardware::camera::provider::ICameraProvider>* keepAlive);
     struct ProviderInfo : public virtual RefBase {
         friend struct HidlProviderInfo;
         friend struct AidlProviderInfo;
@@ -628,7 +618,6 @@ private:
          * Provider is an external lazy HAL
          */
         bool isExternalLazyHAL() const;
-        bool isVendorLazyStop() const;
 
         // Basic device information, common to all camera devices
         struct DeviceInfo {

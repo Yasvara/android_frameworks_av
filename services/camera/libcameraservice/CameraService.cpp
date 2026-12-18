@@ -38,11 +38,6 @@
 #include <aidl/AidlCameraService.h>
 #include <android-base/macros.h>
 #include <android-base/parseint.h>
-#include <android-base/properties.h>
-#include <android/binder_manager.h>
-
-#include <chrono>
-#include <thread>
 #include <android-base/strings.h>
 #include <android/companion/virtualnative/IVirtualDeviceManagerNative.h>
 #include <binder/ActivityManager.h>
@@ -5610,10 +5605,6 @@ void CameraService::ClientEventListener::onClientAdded(
         sp<CameraService::BasicClient>>& descriptor) {
     const auto& basicClient = descriptor.getValue();
     if (basicClient.get() != nullptr) {
-        if (CameraService::BasicClient::sCameraService != nullptr) {
-            CameraService::BasicClient::sCameraService->mActiveClientCount.fetch_add(
-                    1, std::memory_order_acq_rel);
-        }
         BatteryNotifier& notifier(BatteryNotifier::getInstance());
         notifier.noteStartCamera(toString8(descriptor.getKey()),
                 static_cast<int>(basicClient->getClientUid()));
@@ -5625,10 +5616,6 @@ void CameraService::ClientEventListener::onClientRemoved(
         sp<CameraService::BasicClient>>& descriptor) {
     const auto& basicClient = descriptor.getValue();
     if (basicClient.get() != nullptr) {
-        if (CameraService::BasicClient::sCameraService != nullptr) {
-            CameraService::BasicClient::sCameraService->mActiveClientCount.fetch_sub(
-                    1, std::memory_order_acq_rel);
-        }
         BatteryNotifier& notifier(BatteryNotifier::getInstance());
         notifier.noteStopCamera(toString8(descriptor.getKey()),
                 static_cast<int>(basicClient->getClientUid()));
