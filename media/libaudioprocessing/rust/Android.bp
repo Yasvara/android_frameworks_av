@@ -6,7 +6,7 @@ rust_ffi_static {
     name: "libaudioprocessing_rs",
     defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "audioprocessing_rs",
-    edition: "2021",
+    edition: "2024",
     srcs: ["src/lib.rs"],
     include_dirs: ["include"],
     vendor_available: true,
@@ -22,7 +22,7 @@ rust_ffi_static {
 rust_test_host {
     name: "libaudioprocessing_rs_test",
     crate_name: "audioprocessing_rs",
-    edition: "2021",
+    edition: "2024",
     srcs: ["src/lib.rs"],
     test_suites: ["general-tests"],
 }

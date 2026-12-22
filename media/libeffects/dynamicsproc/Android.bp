@@ -45,6 +45,9 @@ cc_defaults {
         "liblog",
         "libutils",
     ],
+    static_libs: [
+        "libeffects_hotpath_rs",
+    ],
     header_libs: [
         "libaudioeffects",
         "libeigen",

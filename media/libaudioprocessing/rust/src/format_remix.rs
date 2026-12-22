@@ -163,7 +163,7 @@ unsafe fn clamp_f32_inplace_neon(buf: *mut f32, sample_count: usize, pos_lim: f3
 /// Clamps `sample_count` IEEE-754 `f32` samples in-place to `[-limit, +limit]`.
 /// NaN samples are replaced with `0.0`, and `±Inf` are clamped to `±limit`.
 /// If `limit` is NaN or negative, samples are clamped to `0.0`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_clamp_f32_inplace(
     buf: *mut f32,
     sample_count: usize,
@@ -269,7 +269,7 @@ unsafe fn adjust_channels_f32_stereo_to_mono_neon(
 /// - `dst_ch > src_ch` (`src_ch >= 2`): copies `src_ch` channels and zero-fills trailing channels.
 ///
 /// Safe for non-overlapping buffers and in-place (`dst == src`) calls.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_adjust_channels_f32(
     dst: *mut f32,
     dst_ch: usize,
@@ -487,7 +487,7 @@ unsafe fn adjust_channels_i16_stereo_to_mono_neon(
 /// - `dst_ch > src_ch` (`src_ch >= 2`): copies `src_ch` channels and zero-fills trailing channels.
 ///
 /// Safe for non-overlapping buffers and in-place (`dst == src`) calls.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_adjust_channels_i16(
     dst: *mut i16,
     dst_ch: usize,
@@ -679,7 +679,7 @@ unsafe fn convert_i16_to_f32_neon(dst: *mut f32, src: *const i16, sample_count: 
 }
 
 /// Converts `sample_count` signed 16-bit Q0.15 samples to `f32` in `[-1.0, 1.0)`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_convert_i16_to_f32(
     dst: *mut f32,
     src: *const i16,
@@ -774,7 +774,7 @@ unsafe fn convert_f32_to_i16_neon(dst: *mut i16, src: *const f32, sample_count: 
 /// Converts `sample_count` `f32` samples to signed 16-bit Q0.15 with clamping to
 /// `[-32768, 32767]`, round-to-nearest (ties away from zero), and `NaN -> 0`.
 /// Safe when `dst == src` (shrinking in-place).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_convert_f32_to_i16(
     dst: *mut i16,
     src: *const f32,
@@ -834,7 +834,7 @@ unsafe fn convert_i32_to_f32_neon(dst: *mut f32, src: *const i32, sample_count: 
 
 /// Converts `sample_count` signed 32-bit Q0.31 samples to `f32` in `[-1.0, 1.0]`.
 /// Safe for in-place (`dst == src`) conversion.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_convert_i32_to_f32(
     dst: *mut f32,
     src: *const i32,
@@ -897,7 +897,7 @@ unsafe fn convert_f32_to_i32_neon(dst: *mut i32, src: *const f32, sample_count: 
 /// Converts `sample_count` `f32` samples to signed 32-bit Q0.31 with saturation to
 /// `[i32::MIN, i32::MAX]`, round-to-nearest (ties away from zero), and `NaN -> 0`.
 /// Safe for in-place (`dst == src`) conversion.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_convert_f32_to_i32(
     dst: *mut i32,
     src: *const f32,
@@ -1034,7 +1034,7 @@ unsafe fn dot_f32_neon(a: *const f32, b: *const f32, len: usize) -> f32 {
 /// Applies a row-major `dst_ch x src_ch` channel remix matrix to `frame_count` interleaved
 /// `f32` frames:
 /// `dst[f * dst_ch + o] = sum_{i=0..src_ch} matrix[o * src_ch + i] * src[f * src_ch + i]`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_remix_matrix_f32(
     dst: *mut f32,
     dst_ch: usize,

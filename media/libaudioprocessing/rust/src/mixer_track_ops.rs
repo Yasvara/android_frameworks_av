@@ -197,7 +197,7 @@ unsafe fn one_track_i16_stereo_no_resample_neon(
 /// Supports both constant gain (`inc_l == 0 && inc_r == 0`, with unity-copy and
 /// mute-zero fast paths) and per-frame linear volume ramping in U4.28 fixed point
 /// (`vol_l`, `vol_r`, `inc_l`, `inc_r`), with signed 16-bit saturation.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_one_track_i16_stereo_no_resample(
     out: *mut i16,
     inp: *const i16,
@@ -379,7 +379,7 @@ unsafe fn scale_haptic_f32_neon(
 /// - `0.0 < scale <= 1.0` applies linear gain `x * scale` clamped to `[-limit, limit]`.
 /// - `scale > 1.0` applies `x * scale / fma(scale - 1, x^2, 1)` clamped to `[-limit, limit]`.
 /// - `limit` is `max_amplitude` when `0.0 < max_amplitude < 1.0`, else `1.0`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_scale_haptic_f32(
     dst: *mut f32,
     src: *const f32,
@@ -465,7 +465,7 @@ unsafe fn zero_i32_neon(buf: *mut i32, sample_count: usize) {
 }
 
 /// Zero `sample_count` `f32` samples in `buf` using cache-line-unrolled NEON stores.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_zero_f32(buf: *mut f32, sample_count: usize) {
     if buf.is_null() || sample_count == 0 {
         return;
@@ -482,7 +482,7 @@ pub unsafe extern "C" fn ap_rs_zero_f32(buf: *mut f32, sample_count: usize) {
 }
 
 /// Zero `sample_count` `i32` samples in `buf` using cache-line-unrolled NEON stores.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_zero_i32(buf: *mut i32, sample_count: usize) {
     if buf.is_null() || sample_count == 0 {
         return;
@@ -538,7 +538,7 @@ unsafe fn interleave_stereo_f32_neon(
 
 /// Interleave planar `left[0..frame_count]` and `right[0..frame_count]` into
 /// stereo `dst[0..2*frame_count]` (`L0, R0, L1, R1, ...`) using NEON `vst2q_f32`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_interleave_stereo_f32(
     dst: *mut f32,
     left: *const f32,
@@ -598,7 +598,7 @@ unsafe fn deinterleave_stereo_f32_neon(
 
 /// Deinterleave stereo `src[0..2*frame_count]` (`L0, R0, L1, R1, ...`) into
 /// planar `left[0..frame_count]` and `right[0..frame_count]` using NEON `vld2q_f32`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_deinterleave_stereo_f32(
     left: *mut f32,
     right: *mut f32,

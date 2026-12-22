@@ -5763,6 +5763,8 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
                 if (!(mFlags & kFlagIsAsync)) {
                     mErrorLog.log(
                             LOG_TAG, "Block model is only valid with callback set (async mode)");
+                    handleSetSurface(NULL);
+                    closeFramefxVideo();
                     PostReplyWithError(replyID, INVALID_OPERATION);
                     break;
                 }
@@ -5786,6 +5788,8 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
                         mErrorLog.log(LOG_TAG,
                                 "Large Frame params are not supported on OMX codecs."
                                 "Currently only supported on C2 audio codec.");
+                        handleSetSurface(NULL);
+                        closeFramefxVideo();
                         PostReplyWithError(replyID, INVALID_OPERATION);
                         break;
                     }
@@ -5794,12 +5798,16 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
                     if (!mime.startsWith("audio")) {
                         mErrorLog.log(LOG_TAG,
                                 "Large Frame params only works with audio codec");
+                        handleSetSurface(NULL);
+                        closeFramefxVideo();
                         PostReplyWithError(replyID, INVALID_OPERATION);
                         break;
                     }
                     if (!(mFlags & kFlagIsAsync)) {
                             mErrorLog.log(LOG_TAG, "Large Frame audio" \
                                     "config works only with async mode");
+                        handleSetSurface(NULL);
+                        closeFramefxVideo();
                         PostReplyWithError(replyID, INVALID_OPERATION);
                         break;
                     }
@@ -5909,9 +5917,17 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
                     sp<RefBase> obj;
                     (void)msg->findObject("surface", &obj);
                     sp<Surface> surface = static_cast<Surface *>(obj.get());
-                    if (msg->what() == kWhatSetSurface && mFramefxTarget != nullptr
+                    if (msg->what() == kWhatSetSurface && mFramefxVideo != nullptr
+                            && mFramefxTarget != nullptr
                             && surface != nullptr) {
                         err = retargetFramefxVideo(surface);
+                        if (err != OK) {
+                            ALOGW("[%s] framefx retarget failed (%d), falling back to direct surface",
+                                  mComponentName.c_str(), err);
+                            mFramefxDeclined = true;
+                            err = handleSetSurface(surface, true /* callCodec */);
+                            closeFramefxVideo();
+                        }
                     } else if (mSurface == NULL) {
                         // do not support setting surface if it was not set
                         mErrorLog.log(LOG_TAG, base::StringPrintf(
@@ -5925,6 +5941,9 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
                         err = BAD_VALUE;
                     } else {
                         err = handleSetSurface(surface, true /* callCodec */);
+                        if (err == OK && mFramefxVideo != nullptr) {
+                            closeFramefxVideo();
+                        }
                     }
                     break;
                 }
@@ -6160,6 +6179,8 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
                     // We were not able to detach the surface, so force
                     // synchronous release.
                     forceSync = true;
+                } else {
+                    closeFramefxVideo();
                 }
             }
 
@@ -6528,6 +6549,9 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
             // TODO: skip flushing if already FLUSHED
             setState(FLUSHING);
             stopCryptoAsync(true);
+            if (mFramefxVideo != nullptr && mFramefxApi != nullptr && mFramefxApi->flush != nullptr) {
+                mFramefxApi->flush(mFramefxVideo);
+            }
             mCodec->signalFlush();
             returnBuffersToCodec();
             mInputBufferRetryQueue.clear();
@@ -6998,8 +7022,7 @@ void MediaCodec::setState(State newState) {
         handleSetSurface(NULL);
         closeFramefxVideo();
         mFramefxDeclined = false;
-        mFramefxFiltered = false;
-        mFramefxSuperres = false;
+        mFramefxCheckAtUs = 0;
 
         mInputFormat.clear();
         mOutputFormat.clear();
@@ -7772,10 +7795,6 @@ status_t MediaCodec::disconnectFromSurface() {
         mSurfaceGeneration = 0;
         mIsSurfaceToDisplay = false;
     }
-    // The proxy was the surface, and has the app's: give that back with it.
-    if (mFramefxTarget != nullptr) {
-        closeFramefxVideo();
-    }
     return err;
 }
 
@@ -7805,10 +7824,8 @@ void MediaCodec::updateFramefxVideo() {
     const bool hdr = mOutputFormat != nullptr && mOutputFormat->findInt32("color-transfer", &transfer)
             && (transfer == COLOR_TRANSFER_ST2084 || transfer == COLOR_TRANSFER_HLG);
     const bool wanted = mFramefxApi->wanted() != 0 && !hdr;
-    const bool failed = mFramefxTarget != nullptr
+    const bool failed = mFramefxVideo != nullptr && mFramefxTarget != nullptr
             && mFramefxApi->state(mFramefxVideo) == FRAMEFX_VIDEO_FAILED;
-    setFramefxSuperres(mFramefxFiltered && mFramefxTarget != nullptr && wanted && !failed
-            && mFramefxApi->superres(mFramefxVideo) != 0);
 
     if (mFramefxTarget != nullptr) {
         if (wanted && !failed) {
@@ -7823,7 +7840,9 @@ void MediaCodec::updateFramefxVideo() {
         mFramefxApi->detach(mFramefxVideo);
         const status_t err = handleSetSurface(target, true /* callCodec */);
         ALOGI("[%s] video path off: %d", mComponentName.c_str(), err);
-        if (err != OK) {
+        if (err == OK) {
+            closeFramefxVideo();
+        } else {
             // Still on the proxy: it keeps the picture moving, or drops the frames of a dead
             // surface until the app sets another. Try again in a while.
             mFramefxCheckAtUs = nowUs + 1000000;
@@ -7854,9 +7873,12 @@ void MediaCodec::updateFramefxVideo() {
             // Nothing is connected to the app's surface: back to it.
             mFramefxDeclined = true;
             mFramefxApi->detach(mFramefxVideo);
+            mFramefxTarget.clear();
+            mFramefxCheckAtUs = ALooper::GetNowUs() + 1000000;
             err = handleSetSurface(target, true /* callCodec */);
             ALOGW_IF(err != OK, "[%s] could not return to the app's surface: %d",
                      mComponentName.c_str(), err);
+            closeFramefxVideo();
             return;
         }
         ALOGI("[%s] video path on", mComponentName.c_str());
@@ -7884,12 +7906,6 @@ sp<Surface> MediaCodec::configureFramefxVideo(
             return nullptr;
         }
     }
-    if (mComponentName.startsWith("c2.qti.")) {
-        format->setInt32("vendor.ext-mi-sr-enable.value", 1);
-        format->setInt32("vendor.ext-mi-sr-bypass.value", 1);
-        format->setInt32("vendor.ext-mi-ace-sr-bypass.value", 1);
-        mFramefxFiltered = true;
-    }
     int32_t transfer = 0;
     if (mFramefxApi->wanted() == 0 || (format->findInt32("color-transfer", &transfer)
             && (transfer == COLOR_TRANSFER_ST2084 || transfer == COLOR_TRANSFER_HLG))) {
@@ -7904,18 +7920,6 @@ sp<Surface> MediaCodec::configureFramefxVideo(
     return static_cast<Surface *>(mFramefxApi->input(mFramefxVideo));
 }
 
-void MediaCodec::setFramefxSuperres(bool on) {
-    if (on == mFramefxSuperres) {
-        return;
-    }
-    mFramefxSuperres = on;
-    ALOGI("[%s] SR filter %s", mComponentName.c_str(), on ? "on" : "bypassed");
-    sp<AMessage> params = new AMessage;
-    params->setInt32("vendor.ext-mi-sr-bypass.value", on ? 0 : 1);
-    params->setInt32("vendor.ext-mi-ace-sr-bypass.value", on ? 0 : 1);
-    mCodec->signalSetParameters(params);
-}
-
 void MediaCodec::closeFramefxVideo() {
     if (mFramefxVideo != nullptr) {
         mFramefxApi->close(mFramefxVideo);
@@ -7925,6 +7929,10 @@ void MediaCodec::closeFramefxVideo() {
 }
 
 status_t MediaCodec::retargetFramefxVideo(const sp<Surface> &surface) {
+    if (mFramefxApi == nullptr || mFramefxVideo == nullptr
+            || mFramefxTarget == nullptr || surface == nullptr) {
+        return INVALID_OPERATION;
+    }
     uint64_t oldId, newId;
     if (surface->getUniqueId(&newId) == NO_ERROR
             && mFramefxTarget->getUniqueId(&oldId) == NO_ERROR

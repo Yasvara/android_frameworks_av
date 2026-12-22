@@ -28,6 +28,7 @@
 #include <utils/Log.h>
 
 #include "AudioMixerOps.h"
+#include "audioprocessing_rs.h"
 
 // The FCC_2 macro refers to the Fixed Channel Count of 2 for the legacy integer mixer.
 #ifndef FCC_2
@@ -1277,28 +1278,10 @@ void AudioMixerBase::process__oneTrack16BitsStereoNoResampling()
             } while (--outFrames);
             break;
         case AUDIO_FORMAT_PCM_16_BIT:
-            if (CC_UNLIKELY(uint32_t(vl) > UNITY_GAIN_INT || uint32_t(vr) > UNITY_GAIN_INT)) {
-                // volume is boosted, so we might need to clamp even though
-                // we process only one track.
-                do {
-                    uint32_t rl = *reinterpret_cast<const uint32_t *>(in);
-                    in += 2;
-                    int32_t l = mulRL(1, rl, vrl) >> 12;
-                    int32_t r = mulRL(0, rl, vrl) >> 12;
-                    // clamping...
-                    l = clamp16(l);
-                    r = clamp16(r);
-                    *out++ = (r<<16) | (l & 0xFFFF);
-                } while (--outFrames);
-            } else {
-                do {
-                    uint32_t rl = *reinterpret_cast<const uint32_t *>(in);
-                    in += 2;
-                    int32_t l = mulRL(1, rl, vrl) >> 12;
-                    int32_t r = mulRL(0, rl, vrl) >> 12;
-                    *out++ = (r<<16) | (l & 0xFFFF);
-                } while (--outFrames);
-            }
+            ap_rs_one_track_i16_stereo_no_resample(
+                    reinterpret_cast<int16_t*>(out), in, outFrames,
+                    static_cast<int32_t>(vl) << 16, static_cast<int32_t>(vr) << 16, 0, 0);
+            out += outFrames;
             break;
         default:
             LOG_ALWAYS_FATAL("bad mixer format: %d", t->mMixerFormat);

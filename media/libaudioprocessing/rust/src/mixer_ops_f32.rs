@@ -1572,7 +1572,7 @@ mod neon {
 /// # Safety
 /// If `frame_count > 0`, `out` and `inp` must be valid for `2 * frame_count`
 /// `f32` elements and must not overlap unless `out == inp`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn ap_rs_mix_f32_vol_stereo(
     out: *mut f32,
@@ -1601,7 +1601,7 @@ pub extern "C" fn ap_rs_mix_f32_vol_stereo(
 /// # Safety
 /// If `frame_count > 0`, `out` and `inp` must be valid for `2 * frame_count`
 /// `f32` elements and must not overlap unless `out == inp`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn ap_rs_mix_f32_vol_ramp_stereo(
     out: *mut f32,
@@ -1651,7 +1651,7 @@ pub extern "C" fn ap_rs_mix_f32_vol_ramp_stereo(
 /// If `frame_count > 0 && channels > 0`, `out` and `inp` must be valid for
 /// `frame_count * channels` `f32` elements, and `vols` must be valid for
 /// `channels` `f32` elements.
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn ap_rs_mix_f32_vol_multi(
     out: *mut f32,
@@ -1682,7 +1682,7 @@ pub extern "C" fn ap_rs_mix_f32_vol_multi(
 /// If `frame_count > 0 && channels > 0`, `out` and `inp` must be valid for
 /// `frame_count * channels` `f32` elements, and `vols`/`incs` must be valid for
 /// `channels` `f32` elements.
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn ap_rs_mix_f32_vol_ramp_multi(
     out: *mut f32,
@@ -1718,7 +1718,7 @@ pub extern "C" fn ap_rs_mix_f32_vol_ramp_multi(
 /// # Safety
 /// If `frame_count > 0 && channels > 0`, `aux` must be valid for `frame_count`
 /// `f32` elements and `inp` must be valid for `frame_count * channels` `f32` elements.
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn ap_rs_mix_f32_aux(
     aux: *mut f32,
@@ -1748,7 +1748,7 @@ pub extern "C" fn ap_rs_mix_f32_aux(
 /// # Safety
 /// If `frame_count > 0`, `out` must be valid for `2 * frame_count` `i16` elements
 /// and `inp` must be valid for `2 * frame_count` `f32` elements.
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn ap_rs_mix_f32_vol_clamp_stereo(
     out: *mut i16,

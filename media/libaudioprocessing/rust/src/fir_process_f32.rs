@@ -79,7 +79,8 @@ mod arch {
     }
 
     /// 1-channel (mono -> stereo) NEON FMA FIR kernel.
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     pub unsafe fn process_ch1<const INTERP: bool>(
         out: *mut f32,
         half_num_coefs: usize,
@@ -187,7 +188,8 @@ mod arch {
     }
 
     /// 2-channel (stereo -> stereo) NEON FMA FIR kernel.
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     pub unsafe fn process_ch2<const INTERP: bool>(
         out: *mut f32,
         half_num_coefs: usize,
@@ -309,7 +311,8 @@ mod arch {
     }
 
     /// Specialized 4-channel (quad) NEON FMA FIR kernel using `vfmaq_laneq_f32`.
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     pub unsafe fn process_ch4<const INTERP: bool>(
         out: *mut f32,
         half_num_coefs: usize,
@@ -382,7 +385,8 @@ mod arch {
     }
 
     /// Specialized 6-channel (5.1 surround) NEON FMA FIR kernel (`float32x4_t` + `float32x2_t`).
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     pub unsafe fn process_ch6<const INTERP: bool>(
         out: *mut f32,
         half_num_coefs: usize,
@@ -469,7 +473,8 @@ mod arch {
     ///
     /// Loops over 4-channel vector strips in the outer loop so accumulators stay in
     /// NEON registers across all `half_num_coefs` taps without stack spilling or heap allocation.
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     pub unsafe fn process_ch_n<const INTERP: bool>(
         out: *mut f32,
         half_num_coefs: usize,
@@ -993,7 +998,7 @@ unsafe fn fir_block_loop<const INTERP: bool>(
 /// - `out_phase_frac` and `out_consumed_frames` may be null or valid writable pointers.
 ///
 /// Returns the number of output frames written (`out_frames` on success, `0` on invalid args).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn fir_process_f32_block(
     impulse: *const f32,
     half_num_coefs: usize,
@@ -1079,7 +1084,7 @@ pub unsafe extern "C" fn fir_process_f32_block(
 /// # Safety
 /// Same memory preconditions as [`fir_process_f32_block`] for a single output frame
 /// (`phase_frac < phase_wrap`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn fir_process_f32_frame(
     impulse: *const f32,
     half_num_coefs: usize,
@@ -1140,7 +1145,7 @@ pub unsafe extern "C" fn fir_process_f32_frame(
 /// - `s_p` must have `half_num_coefs - 1` frames valid before it; `s_n` must have
 ///   `half_num_coefs` frames valid starting at `s_n`.
 /// - `out` must have space for `max(2, channels)` floats.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn fir_process_l_f32(
     out: *mut f32,
     half_num_coefs: usize,
@@ -1215,7 +1220,7 @@ pub unsafe extern "C" fn fir_process_l_f32(
 /// - `s_p` must have `half_num_coefs - 1` frames valid before it; `s_n` must have
 ///   `half_num_coefs` frames valid starting at `s_n`.
 /// - `out` must have space for `max(2, channels)` floats.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn fir_process_f32(
     out: *mut f32,
     half_num_coefs: usize,

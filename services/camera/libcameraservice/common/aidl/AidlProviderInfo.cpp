@@ -953,6 +953,9 @@ status_t AidlProviderInfo::AidlDeviceInfo3::setTorchMode(bool enabled) {
         ALOGE("%s Unable to set torch mode: %s", __FUNCTION__, s.getMessage());
         return mapToStatusT(s);
     }
+    if (!enabled) {
+        mTorchStrengthLevel = 0;
+    }
     return OK;
 }
 

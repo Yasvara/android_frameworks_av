@@ -15,49 +15,52 @@
 ** limitations under the License.
 */
 
-//#define LOG_NDEBUG 0
 #define LOG_TAG "ServiceLog"
 #include <utils/Log.h>
 
-#include <time.h>
+#include <string.h>
 
 #include "ServiceLog.h"
+#include "mediaresourcemanager_rs.h"
 
 static const size_t kDefaultMaxNum = 100;
 
 namespace android {
 
-ServiceLog::ServiceLog() : mMaxNum(kDefaultMaxNum), mLogs(mMaxNum) {}
-ServiceLog::ServiceLog(size_t maxNum) : mMaxNum(maxNum), mLogs(mMaxNum) {}
+ServiceLog::ServiceLog() : mRsLog(mrm_rs_service_log_new(kDefaultMaxNum)) {}
+
+ServiceLog::ServiceLog(size_t maxNum) : mRsLog(mrm_rs_service_log_new(maxNum)) {}
+
+ServiceLog::~ServiceLog() {
+    mrm_rs_service_log_free(mRsLog);
+    mRsLog = nullptr;
+}
 
 void ServiceLog::add(const String8 &log) {
-    Mutex::Autolock lock(mLock);
-    time_t now = time(0);
-    char buf[64];
-    strftime(buf, sizeof(buf), "%m-%d %T", localtime(&now));
-    mLogs.add(String8::format("%s %s", buf, log.c_str()));
+    mrm_rs_service_log_add(
+            mRsLog,
+            reinterpret_cast<const uint8_t*>(log.c_str()),
+            log.size());
 }
 
 String8 ServiceLog::toString(const char *linePrefix) const {
-    Mutex::Autolock lock(mLock);
+    uint8_t* out_ptr = nullptr;
+    size_t out_len = 0;
+    const size_t prefix_len = linePrefix ? strlen(linePrefix) : 0;
+    mrm_rs_service_log_to_string(
+            mRsLog,
+            reinterpret_cast<const uint8_t*>(linePrefix),
+            prefix_len,
+            &out_ptr,
+            &out_len);
     String8 result;
-    for (const auto& log : mLogs) {
-        addLine(log.c_str(), linePrefix, &result);
-    }
-    if (mLogs.size() == mMaxNum) {
-        addLine("...", linePrefix, &result);
-    } else if (mLogs.size() == 0) {
-        addLine("[no events yet]", linePrefix, &result);
+    if (out_ptr != nullptr) {
+        if (out_len > 0) {
+            result.setTo(reinterpret_cast<const char*>(out_ptr), out_len);
+        }
+        mrm_rs_string_free(out_ptr, out_len);
     }
     return result;
-}
-
-void ServiceLog::addLine(const char *log, const char *prefix, String8 *result) const {
-    if (prefix != NULL) {
-        result->append(prefix);
-    }
-    result->append(log);
-    result->append("\n");
 }
 
 } // namespace android

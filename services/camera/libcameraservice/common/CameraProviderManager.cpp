@@ -28,8 +28,11 @@
 #include <aidl/android/hardware/camera/device/ICameraDevice.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <fcntl.h>
 #include <thread>
+#include <unistd.h>
 #include "common/DepthPhotoProcessor.h"
 #include "hidl/HidlProviderInfo.h"
 #include "aidl/AidlProviderInfo.h"
@@ -78,6 +81,74 @@ const bool kEnableLazyHal(property_get_bool("ro.camera.enableLazyHal", false));
 const std::string kExternalProviderName = "external/0";
 const std::string kVirtualProviderName = "virtual/0";
 
+// Zero-HAL direct PMIC flash LED fast path for lazy AIDL camera providers.
+// Avoids cold-starting vendor.qti.camera.provider-service_64 (~814-845 ms) just
+// to toggle the rear flashlight when the camera HAL is idle (0 MB RAM).
+constexpr const char* kTorch0BrightnessPath = "/sys/class/leds/led:torch_0/brightness";
+constexpr const char* kTorch3BrightnessPath = "/sys/class/leds/led:torch_3/brightness";
+constexpr const char* kSwitch0BrightnessPath = "/sys/class/leds/led:switch_0/brightness";
+constexpr int32_t kMaxDirectTorchBrightness = 200; // safe below hardware max_brightness=300
+std::atomic<bool> gDirectSysfsTorchActive{false};
+
+bool writeSysfsInt(const char* path, int32_t value) {
+    int fd = TEMP_FAILURE_RETRY(open(path, O_WRONLY | O_CLOEXEC));
+    if (fd < 0) return false;
+    char buf[16];
+    int n = snprintf(buf, sizeof(buf), "%d\n", value);
+    bool ok = (n > 0) && (TEMP_FAILURE_RETRY(write(fd, buf, n)) == n);
+    close(fd);
+    return ok;
+}
+
+bool directSysfsTorchNodesWritable() {
+    return access(kSwitch0BrightnessPath, W_OK) == 0 &&
+           access(kTorch0BrightnessPath, W_OK) == 0 &&
+           access(kTorch3BrightnessPath, W_OK) == 0;
+}
+
+void disableDirectSysfsTorchIfActive() {
+    if (!gDirectSysfsTorchActive.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    writeSysfsInt(kSwitch0BrightnessPath, 0);
+    writeSysfsInt(kTorch0BrightnessPath, 0);
+    writeSysfsInt(kTorch3BrightnessPath, 0);
+    ALOGI("DirectSysfsTorch: handed off LED to camera provider (OFF)");
+}
+
+bool tryDirectSysfsTorch(const std::string& id, bool enabled, int32_t strengthLevel,
+        int32_t maxStrengthLevel) {
+    if (id != "0" && id != "3") return false;
+    if (!directSysfsTorchNodesWritable()) return false;
+
+    if (!enabled || strengthLevel <= 0) {
+        writeSysfsInt(kSwitch0BrightnessPath, 0);
+        writeSysfsInt(kTorch0BrightnessPath, 0);
+        writeSysfsInt(kTorch3BrightnessPath, 0);
+        gDirectSysfsTorchActive.store(false, std::memory_order_release);
+        ALOGI("DirectSysfsTorch: id=%s OFF (zero HAL wake)", id.c_str());
+        return true;
+    }
+
+    int32_t denom = (maxStrengthLevel > 0) ? maxStrengthLevel : 100;
+    int32_t clamped = std::clamp(strengthLevel, 1, denom);
+    int32_t hw = std::clamp((clamped * kMaxDirectTorchBrightness + denom / 2) / denom,
+                            1, kMaxDirectTorchBrightness);
+    if (!writeSysfsInt(kTorch0BrightnessPath, hw) ||
+        !writeSysfsInt(kTorch3BrightnessPath, hw) ||
+        !writeSysfsInt(kSwitch0BrightnessPath, 1)) {
+        writeSysfsInt(kSwitch0BrightnessPath, 0);
+        writeSysfsInt(kTorch0BrightnessPath, 0);
+        writeSysfsInt(kTorch3BrightnessPath, 0);
+        gDirectSysfsTorchActive.store(false, std::memory_order_release);
+        return false;
+    }
+    gDirectSysfsTorchActive.store(true, std::memory_order_release);
+    ALOGI("DirectSysfsTorch: id=%s ON level=%d/%d -> hw=%d (zero HAL wake)",
+          id.c_str(), clamped, denom, hw);
+    return true;
+}
+
 } // anonymous namespace
 
 // Wakes a lazy AIDL camera provider without holding mInterfaceMutex across slow
@@ -101,6 +172,7 @@ status_t CameraProviderManager::ensureLazyAidlProviderReady(
         *keepAlive = std::move(active);
         return OK;
     }
+    disableDirectSysfsTorchIfActive();
     lock.unlock();
     auto provider = aidlProvider->startProviderInterface();
     lock.lock();
@@ -663,6 +735,10 @@ status_t CameraProviderManager::getTorchStrengthLevel(const std::string &id,
     auto deviceInfo = findDeviceInfoLocked(id);
     if (deviceInfo == nullptr) return NAME_NOT_FOUND;
 
+    if (gDirectSysfsTorchActive.load(std::memory_order_acquire) && torchStrength != nullptr) {
+        *torchStrength = deviceInfo->mTorchStrengthLevel;
+        return OK;
+    }
     return deviceInfo->getTorchStrengthLevel(torchStrength);
 }
 
@@ -676,6 +752,16 @@ status_t CameraProviderManager::turnOnTorchWithStrengthLevel(const std::string &
     sp<ProviderInfo> parentProvider = deviceInfo->mParentProvider.promote();
     if (parentProvider == nullptr) {
         return DEAD_OBJECT;
+    }
+    if (parentProvider->getIPCTransport() == IPCTransport::AIDL) {
+        auto* aidlProvider = static_cast<AidlProviderInfo*>(parentProvider.get());
+        if (aidlProvider->isLazyHal() && !aidlProvider->isProviderInterfaceActive()) {
+            int32_t maxLevel = deviceInfo->mTorchMaximumStrengthLevel;
+            if (tryDirectSysfsTorch(deviceInfo->mId, true, torchStrength, maxLevel)) {
+                deviceInfo->mTorchStrengthLevel = torchStrength;
+                return OK;
+            }
+        }
     }
     std::shared_ptr<aidl::android::hardware::camera::provider::ICameraProvider> providerKeepAlive;
     status_t wakeRes = ensureLazyAidlProviderReady(lock, parentProvider, &providerKeepAlive);
@@ -776,13 +862,28 @@ status_t CameraProviderManager::setTorchMode(const std::string &id, bool enabled
         return DEAD_OBJECT;
     }
 
-    // If torch is already OFF and lazy provider is inactive, avoid waking the HAL.
-    if (!enabled && parentProvider->getIPCTransport() == IPCTransport::AIDL) {
+    // Fast path for lazy AIDL provider when HAL is idle: toggle PMIC flash LED sysfs directly.
+    if (parentProvider->getIPCTransport() == IPCTransport::AIDL) {
         auto* aidlProvider = static_cast<AidlProviderInfo*>(parentProvider.get());
-        if (aidlProvider->isLazyHal() &&
-            !hasTorchRef(deviceInfo->mId) &&
-            !aidlProvider->isProviderInterfaceActive()) {
-            return OK;
+        if (aidlProvider->isLazyHal() && !aidlProvider->isProviderInterfaceActive()) {
+            if (!enabled) {
+                if (gDirectSysfsTorchActive.load(std::memory_order_acquire)) {
+                    tryDirectSysfsTorch(deviceInfo->mId, false, 0, 0);
+                    deviceInfo->mTorchStrengthLevel = 0;
+                    return OK;
+                }
+                if (!hasTorchRef(deviceInfo->mId)) {
+                    return OK;
+                }
+            } else {
+                int32_t defLevel = deviceInfo->mTorchDefaultStrengthLevel;
+                int32_t maxLevel = deviceInfo->mTorchMaximumStrengthLevel;
+                if (tryDirectSysfsTorch(deviceInfo->mId, true, defLevel > 0 ? defLevel : 100,
+                                        maxLevel)) {
+                    deviceInfo->mTorchStrengthLevel = defLevel > 0 ? defLevel : 100;
+                    return OK;
+                }
+            }
         }
     }
 

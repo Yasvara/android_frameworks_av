@@ -345,7 +345,7 @@ pub fn fir_gen_i16(
 /// # Safety
 /// When `coefs` is non-null and properly aligned for `f32`, it must point to
 /// writable memory for at least `(num_phases + 1) * half_num_coefs` `f32` elements.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ap_rs_fir_gen_f32(
     coefs: *mut f32,
     num_phases: i32,
@@ -394,7 +394,7 @@ pub extern "C" fn ap_rs_fir_gen_f32(
 /// # Safety
 /// When `coefs` is non-null and properly aligned for `i16`, it must point to
 /// writable memory for at least `(num_phases + 1) * half_num_coefs` `i16` elements.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ap_rs_fir_gen_i16(
     coefs: *mut i16,
     num_phases: i32,

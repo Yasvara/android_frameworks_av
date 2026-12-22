@@ -31,6 +31,7 @@
 
 #include <audio_effects/effect_visualizer.h>
 #include <audio_utils/primitives.h>
+#include <effects_hotpath_rs.h>
 
 #ifdef BUILD_FLOAT
 
@@ -342,10 +343,7 @@ int Visualizer_process(
 
 #ifdef BUILD_FLOAT
         float maxSample = 0.f;
-        for (size_t inIdx = 0; inIdx < sampleLen; ++inIdx) {
-            maxSample = fmax(maxSample, fabs(inBuffer->f32[inIdx]));
-            rmsSqAcc += inBuffer->f32[inIdx] * inBuffer->f32[inIdx];
-        }
+        fx_rs_vis_peak_rms_sq_f32(inBuffer->f32, sampleLen, &maxSample, &rmsSqAcc);
         maxSample *= 1 << 15; // scale to int16_t, with exactly 1 << 15 representing positive num.
         rmsSqAcc *= 1 << 30; // scale to int16_t * 2
 #else
@@ -458,9 +456,7 @@ int Visualizer_process(
     if (inBuffer->raw != outBuffer->raw) {
 #ifdef BUILD_FLOAT
         if (pContext->mConfig.outputCfg.accessMode == EFFECT_BUFFER_ACCESS_ACCUMULATE) {
-            for (size_t i = 0; i < sampleLen; ++i) {
-                outBuffer->f32[i] += inBuffer->f32[i];
-            }
+            fx_rs_accumulate_f32(outBuffer->f32, inBuffer->f32, sampleLen);
         } else {
             memcpy(outBuffer->raw, inBuffer->raw, sampleLen * sizeof(float));
         }

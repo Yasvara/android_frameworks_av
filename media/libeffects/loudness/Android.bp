@@ -38,6 +38,10 @@ cc_library {
         "liblog",
     ],
 
+    static_libs: [
+        "libeffects_hotpath_rs",
+    ],
+
     relative_install_path: "soundfx",
 
     header_libs: ["libaudioeffects"],

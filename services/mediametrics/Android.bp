@@ -94,51 +94,25 @@ cc_defaults {
     ],
 }
 
-cc_binary {
+rust_binary {
     name: "mediametrics",
-    defaults: [
-        "mediametrics_flags_defaults",
-    ],
-
-    cflags: [],
-
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "mediametrics",
+    prefer_rlib: true,
     srcs: [
-        "main_mediametrics.cpp",
+        "rust/src/main.rs",
     ],
-
-    shared_libs: [
-        "libbinder_ndk",
-        "liblog",
-        "libutils",
-        "libmediametricsservice",
-        // the media.metrics native idl
-        "mediametricsservice-aidl-V1-ndk",
-        // the media_metrics java/system server
-        "media_metrics_aidl_interface-V1-ndk",
-    ] + select(release_flag("RELEASE_MEDIAMETRICS_MODULE"), {
-        true: [],
-        default: [
-            "libmediautils", // LimitProcessMemory
-        ],
-    }),
-
-    header_libs: [
-        "libaudioutils_headers",
-        "libmediametrics_headers",
+    rustlibs: [
+        "libbinder_rs",
+        "liblibc",
+        "librustutils",
+        "mediametricsservice-aidl-V1-rust",
     ],
-
-    // within the library, we use "xxx.h"
-    local_include_dirs: [
-        "include/mediametricsservice",
-    ],
-
     init_rc: ["mediametrics.rc"],
-
     apex_available: [
         "//apex_available:platform",
         "com.android.media",
     ],
-
     min_sdk_version: "31",
 }
 

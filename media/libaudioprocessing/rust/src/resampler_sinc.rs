@@ -780,7 +780,7 @@ unsafe fn resample_impl<const CHANNELS: usize>(
 /// - `out` must point to at least `out_frames * 2` writable `i32` elements.
 /// - `inp` must point to at least `in_frames * 2` readable `i16` elements.
 /// - `phase_in_out` and (if non-null) `consumed_in` must be valid pointers.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_sinc_resample_stereo16(
     state: *mut i16,
     impulse: *mut *mut i16,
@@ -821,7 +821,7 @@ pub unsafe extern "C" fn ap_rs_sinc_resample_stereo16(
 /// - `out` must point to at least `out_frames * 2` writable `i32` elements.
 /// - `inp` must point to at least `in_frames` readable `i16` elements.
 /// - `phase_in_out` and (if non-null) `consumed_in` must be valid pointers.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_sinc_resample_mono16(
     state: *mut i16,
     impulse: *mut *mut i16,

@@ -1,0 +1,19 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: [
+        "frameworks_av_media_libstagefright_colorconversion_license",
+    ],
+}
+
+rust_ffi_static {
+    name: "libstagefright_colorconversion_hotpath_rs",
+    crate_name: "stagefright_colorconversion_hotpath_rs",
+    edition: "2024",
+    srcs: ["src/lib.rs"],
+    export_include_dirs: ["include"],
+    visibility: [
+        "//frameworks/av/media/libstagefright/colorconversion:__subpackages__",
+    ],
+}

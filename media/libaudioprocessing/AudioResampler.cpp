@@ -27,6 +27,7 @@
 
 #include <audio_utils/primitives.h>
 #include <media/AudioResampler.h>
+#include "audioprocessing_rs.h"
 #include "AudioResamplerSinc.h"
 #include "AudioResamplerCubic.h"
 #include "AudioResamplerDyn.h"
@@ -372,40 +373,21 @@ size_t AudioResamplerOrder1::resampleStereo16(int32_t* out, size_t outFrameCount
         }
 
         int16_t *in = mBuffer.i16;
-
-        // handle boundary case
-        while (inputIndex == 0) {
-            // ALOGE("boundary case");
-            out[outputIndex++] += vl * Interp(mX0L, in[0], phaseFraction);
-            out[outputIndex++] += vr * Interp(mX0R, in[1], phaseFraction);
-            Advance(&inputIndex, &phaseFraction, phaseIncrement);
-            if (outputIndex == outputSampleCount) {
-                break;
-            }
-        }
-
-        // process input samples
-        // ALOGE("general case");
-
-#ifdef ASM_ARM_RESAMP1  // asm optimisation for ResamplerOrder1
-        if (inputIndex + 2 < mBuffer.frameCount) {
-            int32_t* maxOutPt;
-            int32_t maxInIdx;
-
-            maxOutPt = out + (outputSampleCount - 2);   // 2 because 2 frames per loop
-            maxInIdx = mBuffer.frameCount - 2;
-            AsmStereo16Loop(in, maxOutPt, maxInIdx, outputIndex, out, inputIndex, vl, vr,
-                    phaseFraction, phaseIncrement);
-        }
-#endif  // ASM_ARM_RESAMP1
-
-        while (outputIndex < outputSampleCount && inputIndex < mBuffer.frameCount) {
-            out[outputIndex++] += vl * Interp(in[inputIndex*2-2],
-                    in[inputIndex*2], phaseFraction);
-            out[outputIndex++] += vr * Interp(in[inputIndex*2-1],
-                    in[inputIndex*2+1], phaseFraction);
-            Advance(&inputIndex, &phaseFraction, phaseIncrement);
-        }
+        ApLinearState st{
+            (inputIndex == 0) ? mX0L : static_cast<int32_t>(in[inputIndex * 2 - 2]),
+            (inputIndex == 0) ? mX0R : static_cast<int32_t>(in[inputIndex * 2 - 1]),
+        };
+        const size_t availIn = mBuffer.frameCount - inputIndex;
+        const size_t remOutFrames = (outputSampleCount - outputIndex) / 2;
+        size_t consumedIn = 0;
+        const size_t written = ap_rs_linear_resample_stereo16(
+                &st, &out[outputIndex], remOutFrames,
+                in + inputIndex * 2, availIn,
+                &phaseFraction, phaseIncrement, vl, vr, &consumedIn);
+        outputIndex += written * 2;
+        inputIndex += consumedIn;
+        mX0L = st.x0_l;
+        mX0R = st.x0_r;
 
         // ALOGE("loop done - outputIndex=%d, inputIndex=%d", outputIndex, inputIndex);
 
@@ -467,41 +449,20 @@ size_t AudioResamplerOrder1::resampleMono16(int32_t* out, size_t outFrameCount,
             // mBuffer.frameCount == 0 now so we reload a new buffer
         }
         int16_t *in = mBuffer.i16;
-
-        // handle boundary case
-        while (inputIndex == 0) {
-            // ALOGE("boundary case");
-            int32_t sample = Interp(mX0L, in[0], phaseFraction);
-            out[outputIndex++] += vl * sample;
-            out[outputIndex++] += vr * sample;
-            Advance(&inputIndex, &phaseFraction, phaseIncrement);
-            if (outputIndex == outputSampleCount) {
-                break;
-            }
-        }
-
-        // process input samples
-        // ALOGE("general case");
-
-#ifdef ASM_ARM_RESAMP1  // asm optimisation for ResamplerOrder1
-        if (inputIndex + 2 < mBuffer.frameCount) {
-            int32_t* maxOutPt;
-            int32_t maxInIdx;
-
-            maxOutPt = out + (outputSampleCount - 2);
-            maxInIdx = (int32_t)mBuffer.frameCount - 2;
-                AsmMono16Loop(in, maxOutPt, maxInIdx, outputIndex, out, inputIndex, vl, vr,
-                        phaseFraction, phaseIncrement);
-        }
-#endif  // ASM_ARM_RESAMP1
-
-        while (outputIndex < outputSampleCount && inputIndex < mBuffer.frameCount) {
-            int32_t sample = Interp(in[inputIndex-1], in[inputIndex],
-                    phaseFraction);
-            out[outputIndex++] += vl * sample;
-            out[outputIndex++] += vr * sample;
-            Advance(&inputIndex, &phaseFraction, phaseIncrement);
-        }
+        ApLinearState st{
+            (inputIndex == 0) ? mX0L : static_cast<int32_t>(in[inputIndex - 1]),
+            0,
+        };
+        const size_t availIn = mBuffer.frameCount - inputIndex;
+        const size_t remOutFrames = (outputSampleCount - outputIndex) / 2;
+        size_t consumedIn = 0;
+        const size_t written = ap_rs_linear_resample_mono16(
+                &st, &out[outputIndex], remOutFrames,
+                in + inputIndex, availIn,
+                &phaseFraction, phaseIncrement, vl, vr, &consumedIn);
+        outputIndex += written * 2;
+        inputIndex += consumedIn;
+        mX0L = st.x0_l;
 
 
         // ALOGE("loop done - outputIndex=%d, inputIndex=%d", outputIndex, inputIndex);

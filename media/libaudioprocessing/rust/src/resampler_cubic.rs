@@ -250,7 +250,7 @@ pub fn resample_stereo16(
 ///
 /// # Safety
 /// `st` must be either null (no-op) or a valid, writable pointer to `ApCubicChannelState`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_cubic_init_state(st: *mut ApCubicChannelState) {
     if !st.is_null() {
         (*st).init();
@@ -267,7 +267,7 @@ pub unsafe extern "C" fn ap_rs_cubic_init_state(st: *mut ApCubicChannelState) {
 /// - `out` must point to at least `out_frames * 2` writable `i32` elements.
 /// - `inp` must point to at least `in_frames` readable `i16` elements when `in_frames > 0`.
 /// - `consumed_in`, if non-null, must be a valid writable pointer.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_cubic_resample_mono16(
     st: *mut ApCubicChannelState,
     out: *mut i32,
@@ -326,7 +326,7 @@ pub unsafe extern "C" fn ap_rs_cubic_resample_mono16(
 /// - `out` must point to at least `out_frames * 2` writable `i32` elements.
 /// - `inp` must point to at least `in_frames * 2` readable `i16` elements when `in_frames > 0`.
 /// - `consumed_in`, if non-null, must be a valid writable pointer.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_cubic_resample_stereo16(
     st_l: *mut ApCubicChannelState,
     st_r: *mut ApCubicChannelState,

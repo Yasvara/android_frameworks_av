@@ -29,6 +29,9 @@ cc_defaults {
     shared_libs: [
         "liblog",
     ],
+    static_libs: [
+        "libeffects_hotpath_rs",
+    ],
     header_libs: [
         "libaudioeffects",
         "libaudioutils_headers",
@@ -64,6 +67,7 @@ cc_test {
         "liblog",
     ],
     static_libs: [
+        "libeffects_hotpath_rs",
         "libgmock",
     ],
     cflags: [

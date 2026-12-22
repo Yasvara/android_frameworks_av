@@ -29,6 +29,7 @@
 
 #include <audio_effects/effect_loudnessenhancer.h>
 #include "dsp/core/dynamic_range_compression.h"
+#include <effects_hotpath_rs.h>
 
 static constexpr audio_format_t kProcessFormat = AUDIO_FORMAT_PCM_FLOAT;
 
@@ -291,9 +292,7 @@ int LE_process(
     if (inBuffer->raw != outBuffer->raw) {
         const size_t sampleCount = outBuffer->frameCount * channelCount;
         if (pContext->mConfig.outputCfg.accessMode == EFFECT_BUFFER_ACCESS_ACCUMULATE) {
-            for (size_t i = 0; i < sampleCount; i++) {
-                outBuffer->f32[i] += inBuffer->f32[i];
-            }
+            fx_rs_accumulate_f32(outBuffer->f32, inBuffer->f32, sampleCount);
         } else {
             memcpy(outBuffer->raw, inBuffer->raw, sampleCount * sizeof(float));
         }

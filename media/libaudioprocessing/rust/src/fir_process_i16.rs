@@ -549,7 +549,7 @@ unsafe fn fir_process_loop<const CHANNELS: usize, const INTERPOLATE: bool>(
 /// impulse position reaches `in_frames - half_num_coefs` (requiring `in_frames >= 2 * half_num_coefs`).
 ///
 /// Returns the number of stereo output frames produced and updates `*phase_in_out`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_fir_process_i16(
     out: *mut i32,
     out_frames: usize,
@@ -587,7 +587,7 @@ pub unsafe extern "C" fn ap_rs_fir_process_i16(
 
 /// Extended variant of [`ap_rs_fir_process_i16`] that additionally writes the number of
 /// consumed input frames to `*in_consumed_out` (when non-null).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_fir_process_i16_ex(
     out: *mut i32,
     out_frames: usize,
@@ -698,7 +698,7 @@ pub unsafe extern "C" fn ap_rs_fir_process_i16_ex(
 /// # Safety
 /// `impulse` must have `half_num_coefs - 1` readable frames before it and `half_num_coefs`
 /// readable frames after it (`impulse[-(half_num_coefs-1)*channels ..= half_num_coefs*channels]`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_fir_frame_i16(
     out: *mut i32,
     impulse: *const i16,

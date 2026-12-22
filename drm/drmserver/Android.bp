@@ -57,51 +57,15 @@ soong_config_module_type {
     ],
 }
 
-drmserver_cc_binary {
+rust_binary {
     name: "drmserver",
-
-    srcs: [
-        "main_drmserver.cpp",
-        "DrmManager.cpp",
-        "DrmManagerService.cpp",
-    ],
-
-    shared_libs: [
-        "libmediametrics",
-        "libmediautils",
-        "libcutils",
-        "libutils",
-        "liblog",
-        "libbinder",
-        "libdl",
-        "libdrmframeworkcommon",
-        "libselinux",
-        "libstagefright_foundation",
-    ],
-
-    compile_multilib: "prefer32",
-
-    soong_config_variables: {
-        TARGET_DYNAMIC_64_32_DRMSERVER: {
-            compile_multilib: "both",
-            multilib: {
-                lib32: {
-                    suffix: "32",
-                },
-                lib64: {
-                    suffix: "64",
-                },
-            },
-            required: [
-                "drmserver.zygote64_32.rc",
-                "drmserver.zygote64.rc",
-            ],
-            init_rc: ["drmserver_dynamic.rc"],
-            conditions_default: {
-                init_rc: ["drmserver.rc"],
-            },
-        },
-    },
+    defaults: ["yasvara_hw_rust_defaults"],
+    prefer_rlib: true,
+    crate_name: "drmserver",
+    edition: "2021",
+    srcs: ["rust/src/main.rs"],
+    init_rc: ["drmserver.rc"],
+    shared_libs: ["libbinder_ndk", "libdl", "liblog", "libselinux"],
 }
 
 cc_fuzz {

@@ -70,8 +70,41 @@ aidl_interface {
     versions: ["1"],
 }
 
+rust_ffi_static {
+    name: "libresourcemanagerservice_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "resourcemanagerservice_rs",
+    edition: "2021",
+    srcs: ["rust/src/lib.rs"],
+    rustlibs: [
+        "liblibc",
+        "libyasvara_hw",
+    ],
+    features: [
+        "yasvara_hw",
+    ],
+}
+
+rust_test_host {
+    name: "libresourcemanagerservice_rs_test",
+    crate_name: "resourcemanagerservice_rs_test",
+    edition: "2021",
+    srcs: ["rust/src/lib.rs"],
+    rustlibs: [
+        "liblibc",
+    ],
+}
+
 cc_library {
     name: "libresourcemanagerservice",
+
+    local_include_dirs: [
+        "rust/include",
+    ],
+
+    whole_static_libs: [
+        "libresourcemanagerservice_rs",
+    ],
 
     srcs: [
         "ClientImportanceReclaimPolicy.cpp",

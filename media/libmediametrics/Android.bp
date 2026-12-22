@@ -114,6 +114,14 @@ aidl_interface {
             ],
             min_sdk_version: "31",
         },
+        rust: {
+            enabled: true,
+            apex_available: [
+                "//apex_available:platform",
+                "com.android.media",
+            ],
+            min_sdk_version: "31",
+        },
     },
 
     // stable so we can use across framework/module boundaries

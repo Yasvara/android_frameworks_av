@@ -30,6 +30,7 @@
 #include "libyuv/convert_argb.h"
 #include "libyuv/planar_functions.h"
 #include "libyuv/video_common.h"
+#include <colorconversion_hotpath_rs.h>
 #include <functional>
 #include <sys/time.h>
 
@@ -1297,6 +1298,19 @@ status_t ColorConverter::convertYUVMediaImage(
 
         case ImageSamplingYUV420:
         {
+            if (mSrcImage->isNV21() && mDstFormat == OMX_COLOR_Format16bitRGB565 &&
+                uVertSubsampling == 2 && vVertSubsampling == 2 &&
+                src_stride_u == src_stride_v && src_u == src_v + 1 &&
+                mSrcImage->getMediaImage2().mPlane[MediaImage2::PlaneIndex::U].mColInc == 2 &&
+                mSrcImage->getMediaImage2().mPlane[MediaImage2::PlaneIndex::V].mColInc == 2 &&
+                mSrcImage->getMediaImage2().mPlane[MediaImage2::PlaneIndex::U].mHorizSubsampling == 2 &&
+                mSrcImage->getMediaImage2().mPlane[MediaImage2::PlaneIndex::V].mHorizSubsampling == 2) {
+                cc_rs_nv21_to_rgb565(
+                        src_y, src_v, dst_ptr, src.cropWidth(), src.cropHeight(),
+                        src_stride_y, src_stride_v, dst.mStride, _y, _b_u, _neg_g_u, _neg_g_v,
+                        _r_v, _c16);
+                return OK;
+            }
             // get read function that can read
             // chroma sampling 2 with image
             auto readFromSrcImage = getReadFromChromaHorizSubsampled2Image8b(
@@ -1483,6 +1497,13 @@ status_t ColorConverter::convertYUVP010ToRGBA1010102(
     uint16_t *src_uv = (uint16_t *)((uint8_t *)src.mBits
             + src.mStride * src.mHeight
             + (src.mCropTop / 2) * src.mStride + src.mCropLeft * src.mBpp);
+
+    if ((src.mStride & 1) == 0 && dst.mBpp == 4) {
+        cc_rs_p010_to_abgr2101010(
+                src_y, src_uv, dst_ptr, src.cropWidth(), src.cropHeight(),
+                src.mStride / 2, dst.mStride, _y, _b_u, _neg_g_u, _neg_g_v, _r_v, _c64);
+        return OK;
+    }
 
     for (size_t y = 0; y < src.cropHeight(); ++y) {
         for (size_t x = 0; x < src.cropWidth(); x += 2) {

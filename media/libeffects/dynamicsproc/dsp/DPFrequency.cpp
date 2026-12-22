@@ -19,6 +19,7 @@
 
 #include <log/log.h>
 #include "DPFrequency.h"
+#include <effects_hotpath_rs.h>
 #include <algorithm>
 #include <cmath>
 #include <sys/param.h>
@@ -496,8 +497,9 @@ size_t DPFrequency::processFirstStages(ChannelBuffer &cb) {
     size_t maxBin = std::min(cSize/2, mHalfFFTSize);
 
     //== EqPre (always runs)
-    for (size_t k = 0; k < maxBin; k++) {
-        cb.complexTemp[k] *= cb.mPreEqFactorVector[k];
+    if (maxBin > 0) {
+        fx_rs_dp_complex_scale_vec_f32(reinterpret_cast<float*>(cb.complexTemp.data()),
+                                       cb.mPreEqFactorVector.data(), maxBin);
     }
 
     //== MBC
@@ -510,9 +512,15 @@ size_t DPFrequency::processFirstStages(ChannelBuffer &cb) {
             float preGainFactor = dBtoLinear(pMbcBandParams->gainPreDb);
             float preGainSquared = preGainFactor * preGainFactor;
 
-            for (size_t k = pMbcBandParams->binStart;
-                 k <= pMbcBandParams->binStop && k < maxBin; k++) {
-                fEnergySum += std::norm(cb.complexTemp[k]) * preGainSquared; //mag squared
+            if (pMbcBandParams->binStart < maxBin &&
+                pMbcBandParams->binStart <= pMbcBandParams->binStop) {
+                const size_t bandEnd = std::min<size_t>(pMbcBandParams->binStop + 1, maxBin);
+                const size_t bandLen = bandEnd - pMbcBandParams->binStart;
+                fEnergySum = fx_rs_dp_complex_energy_sum_f32(
+                                     reinterpret_cast<const float*>(
+                                             &cb.complexTemp[pMbcBandParams->binStart]),
+                                     bandLen) *
+                        preGainSquared;
             }
 
             //Eigen FFT is full spectrum, even if the source was real data.
@@ -572,9 +580,13 @@ size_t DPFrequency::processFirstStages(ChannelBuffer &cb) {
             newFactor *= dBtoLinear(pMbcBandParams->gainPostDb);
 
             //apply to this band
-            for (size_t k = pMbcBandParams->binStart;
-                 k <= pMbcBandParams->binStop && k < maxBin; k++) {
-                cb.complexTemp[k] *= newFactor;
+            if (pMbcBandParams->binStart < maxBin &&
+                pMbcBandParams->binStart <= pMbcBandParams->binStop) {
+                const size_t bandEnd = std::min<size_t>(pMbcBandParams->binStop + 1, maxBin);
+                const size_t bandLen = bandEnd - pMbcBandParams->binStart;
+                fx_rs_dp_complex_scale_scalar_f32(
+                        reinterpret_cast<float*>(&cb.complexTemp[pMbcBandParams->binStart]),
+                        bandLen, newFactor);
             }
 
         } //end per band process
@@ -582,18 +594,17 @@ size_t DPFrequency::processFirstStages(ChannelBuffer &cb) {
     } //end MBC
 
     //== EqPost
-    if (cb.mPostEqInUse && cb.mPostEqEnabled) {
-        for (size_t k = 0; k < maxBin; k++) {
-            cb.complexTemp[k] *= cb.mPostEqFactorVector[k];
-        }
+    if (cb.mPostEqInUse && cb.mPostEqEnabled && maxBin > 0) {
+        fx_rs_dp_complex_scale_vec_f32(reinterpret_cast<float*>(cb.complexTemp.data()),
+                                       cb.mPostEqFactorVector.data(), maxBin);
     }
 
     //== Limiter. First Pass
     if (cb.mLimiterInUse && cb.mLimiterEnabled) {
-        float fEnergySum = 0;
-        for (size_t k = 0; k < maxBin; k++) {
-            fEnergySum += std::norm(cb.complexTemp[k]);
-        }
+        float fEnergySum = maxBin > 0
+                ? fx_rs_dp_complex_energy_sum_f32(
+                          reinterpret_cast<const float*>(cb.complexTemp.data()), maxBin)
+                : 0.0f;
 
         //see explanation above for energy computation logic
         fEnergySum = sqrt(fEnergySum * 2) / (mBlockSize * mWindowRms);
@@ -664,8 +675,9 @@ size_t DPFrequency::processLastStages(ChannelBuffer &cb) {
     if (!compareEquality(outputGainFactor, 1.0f)) {
         size_t cSize = cb.complexTemp.size();
         size_t maxBin = std::min(cSize/2, mHalfFFTSize);
-        for (size_t k = 0; k < maxBin; k++) {
-            cb.complexTemp[k] *= outputGainFactor;
+        if (maxBin > 0) {
+            fx_rs_dp_complex_scale_scalar_f32(reinterpret_cast<float*>(cb.complexTemp.data()),
+                                              maxBin, outputGainFactor);
         }
     }
 

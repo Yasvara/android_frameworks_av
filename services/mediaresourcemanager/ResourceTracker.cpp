@@ -24,6 +24,7 @@
 #include "ResourceTracker.h"
 #include "ResourceManagerServiceNew.h"
 #include "ResourceObserverService.h"
+#include "mediaresourcemanager_rs.h"
 
 namespace android {
 
@@ -54,15 +55,25 @@ static bool hasResourceType(MediaResource::Type type, MediaResource::SubType sub
     return false;
 }
 
-// See if the given client is already in the list of clients.
+// See if the given client is already in the list of clients (NEON-accelerated scan).
 inline bool contains(const std::vector<ClientInfo>& clients, const int64_t& clientId) {
-    std::vector<ClientInfo>::const_iterator found =
-        std::find_if(clients.begin(), clients.end(),
-                     [clientId](const ClientInfo& client) -> bool {
-                         return client.mClientId == clientId;
-                     });
-
-    return found != clients.end();
+    const size_t n = clients.size();
+    if (n == 0) {
+        return false;
+    }
+    if (n <= 64) {
+        int64_t stack_ids[64];
+        for (size_t i = 0; i < n; ++i) {
+            stack_ids[i] = clients[i].mClientId;
+        }
+        return mrm_rs_contains_client_id(stack_ids, n, clientId);
+    }
+    std::vector<int64_t> ids;
+    ids.reserve(n);
+    for (const ClientInfo& client : clients) {
+        ids.push_back(client.mClientId);
+    }
+    return mrm_rs_contains_client_id(ids.data(), ids.size(), clientId);
 }
 
 
@@ -611,12 +622,13 @@ bool ResourceTracker::getBiggestClient(int targetPid,
                                        const std::vector<ClientInfo>& clients,
                                        ClientInfo& clientInfo,
                                        MediaResource::SubType primarySubType) {
-    uid_t   uid = -1;
-    int64_t clientId = -1;
-    uint64_t largestValue = 0;
+    const size_t n = clients.size();
+    std::vector<uint64_t> maxValues(n, 0);
+    std::vector<uint8_t> eligible(n, 0);
+    std::vector<uid_t> uids(n, static_cast<uid_t>(-1));
 
-    for (const ClientInfo& client : clients) {
-        // Skip the clients that doesn't belong go the targetPid
+    for (size_t idx = 0; idx < n; ++idx) {
+        const ClientInfo& client = clients[idx];
         if (client.mPid != targetPid) {
             continue;
         }
@@ -624,43 +636,41 @@ bool ResourceTracker::getBiggestClient(int targetPid,
         if (info == nullptr) {
             continue;
         }
-
-        const ResourceList& resources = info->resources;
         bool matchedPrimary =
-            (primarySubType == MediaResource::SubType::kUnspecifiedSubType) ?  true : false;
-        for (const MediaResourceParcel& resource : resources.getResources()) {
-            if (resource.subType == primarySubType) {
+            (primarySubType == MediaResource::SubType::kUnspecifiedSubType);
+        uint64_t clientMaxVal = 0;
+        for (const MediaResourceParcel& resource : info->resources.getResources()) {
+            if (!matchedPrimary &&
+                (resource.subType == primarySubType ||
+                 isHwCodec(resource.subType) == isHwCodec(primarySubType))) {
                 matchedPrimary = true;
-                break;
-            } else if (isHwCodec(resource.subType) == isHwCodec(primarySubType)) {
-                matchedPrimary = true;
-                break;
             }
-        }
-        // Primary type doesn't match, skip the client
-        if (!matchedPrimary) {
-            continue;
-        }
-        for (const MediaResourceParcel& resource : resources.getResources()) {
-            if (hasResourceType(type, subType, resource)) {
-                if (resource.value > largestValue) {
-                    largestValue = resource.value;
-                    clientId = info->clientId;
-                    uid = info->uid;
+            if (hasResourceType(type, subType, resource) && resource.value > 0) {
+                const uint64_t v = static_cast<uint64_t>(resource.value);
+                if (v > clientMaxVal) {
+                    clientMaxVal = v;
                 }
             }
         }
+        if (matchedPrimary && clientMaxVal > 0) {
+            maxValues[idx] = clientMaxVal;
+            eligible[idx] = 1;
+            uids[idx] = info->uid;
+        }
     }
 
-    if (clientId == -1) {
+    size_t bestIdx = 0;
+    uint64_t bestVal = 0;
+    if (!mrm_rs_find_biggest_client_idx(
+                maxValues.data(), eligible.data(), n, &bestIdx, &bestVal)) {
         ALOGE("%s: can't find resource type %s and subtype %s for pid %d",
                  __func__, asString(type), asString(subType), targetPid);
         return false;
     }
 
     clientInfo.mPid = targetPid;
-    clientInfo.mUid = uid;
-    clientInfo.mClientId = clientId;
+    clientInfo.mUid = uids[bestIdx];
+    clientInfo.mClientId = clients[bestIdx].mClientId;
     return true;
 }
 
@@ -670,68 +680,54 @@ bool ResourceTracker::getLeastImportantBiggestClient(int targetPid, int32_t impo
                                                      MediaResource::SubType primarySubType,
                                                      const std::vector<ClientInfo>& clients,
                                                      ClientInfo& clientInfo) {
-    uid_t   uid = -1;
-    int64_t clientId = -1;
-    uint64_t largestValue = 0;
-    int32_t selectedClientImportance = importance;
+    const size_t n = clients.size();
+    std::vector<uint64_t> maxValues(n, 0);
+    std::vector<int32_t> importances(n, importance);
+    std::vector<uid_t> uids(n, static_cast<uid_t>(-1));
 
-    for (const ClientInfo& client : clients) {
-        // Skip the clients that doesn't belong go the targetPid
+    for (size_t idx = 0; idx < n; ++idx) {
+        const ClientInfo& client = clients[idx];
         if (client.mPid != targetPid) {
             continue;
         }
         const ResourceInfo* info = getResourceInfo(client.mPid, client.mClientId);
-        if (info == nullptr) {
+        if (info == nullptr || info->importance <= importance) {
             continue;
         }
-
-        // Make sure the importance is lower.
-        if (info->importance <= importance) {
-            continue;
-        }
-        const ResourceList& resources = info->resources;
         bool matchedPrimary =
-            (primarySubType == MediaResource::SubType::kUnspecifiedSubType) ?  true : false;
-        for (const MediaResourceParcel& resource : resources.getResources()) {
-            if (resource.subType == primarySubType) {
-                matchedPrimary = true;
-            } else if (isHwCodec(resource.subType) == isHwCodec(primarySubType)) {
+            (primarySubType == MediaResource::SubType::kUnspecifiedSubType);
+        uint64_t clientMaxVal = 0;
+        for (const MediaResourceParcel& resource : info->resources.getResources()) {
+            if (!matchedPrimary &&
+                (resource.subType == primarySubType ||
+                 isHwCodec(resource.subType) == isHwCodec(primarySubType))) {
                 matchedPrimary = true;
             }
-        }
-        // Primary type doesn't match, skip the client
-        if (!matchedPrimary) {
-            continue;
-        }
-
-        for (const MediaResourceParcel& resource : resources.getResources()) {
-            if (hasResourceType(type, subType, resource)) {
-                if (resource.value > largestValue) {
-                    largestValue = resource.value;
-                    clientId = info->clientId;
-                    uid = info->uid;
-                    selectedClientImportance = info->importance;
-                } else if (resource.value == largestValue &&
-                           info->importance > selectedClientImportance) {
-                    // If resource values are equal, prefer reclaiming the client with
-                    // LESS importance (higher importance value)
-                    clientId = info->clientId;
-                    uid = info->uid;
-                    selectedClientImportance = info->importance;
+            if (hasResourceType(type, subType, resource) && resource.value > 0) {
+                const uint64_t v = static_cast<uint64_t>(resource.value);
+                if (v > clientMaxVal) {
+                    clientMaxVal = v;
                 }
             }
         }
+        if (matchedPrimary && clientMaxVal > 0) {
+            maxValues[idx] = clientMaxVal;
+            importances[idx] = info->importance;
+            uids[idx] = info->uid;
+        }
     }
 
-    if (clientId == -1) {
+    size_t bestIdx = 0;
+    if (!mrm_rs_find_least_important_biggest_idx(
+                maxValues.data(), importances.data(), n, importance, &bestIdx)) {
         ALOGE("%s: can't find resource type %s and subtype %s for pid %d",
                  __func__, asString(type), asString(subType), targetPid);
         return false;
     }
 
     clientInfo.mPid = targetPid;
-    clientInfo.mUid = uid;
-    clientInfo.mClientId = clientId;
+    clientInfo.mUid = uids[bestIdx];
+    clientInfo.mClientId = clients[bestIdx].mClientId;
     return true;
 }
 

@@ -17,6 +17,7 @@
 
 #include <log/log.h>
 #include "dsp/core/dynamic_range_compression.h"
+#include <effects_hotpath_rs.h>
 #include <system/audio.h>
 
 #include <cmath>
@@ -66,36 +67,11 @@ case CHANNEL_COUNT: \
 
  void AdaptiveDynamicRangeCompression::Compress(size_t channelCount,
         float inputAmp, float inverseScale, float* buffer, size_t frameCount) {
-    using android::audio_utils::intrinsics::internal_array_t;
-    switch (channelCount) {
-        INSTANTIATE_COMPRESS(1);
-        INSTANTIATE_COMPRESS(2);
-        INSTANTIATE_COMPRESS(3);
-        INSTANTIATE_COMPRESS(4);
-        INSTANTIATE_COMPRESS(5);
-        INSTANTIATE_COMPRESS(6);
-        INSTANTIATE_COMPRESS(7);
-        INSTANTIATE_COMPRESS(8);
-        INSTANTIATE_COMPRESS(9);
-        INSTANTIATE_COMPRESS(10);
-        INSTANTIATE_COMPRESS(11);
-        INSTANTIATE_COMPRESS(12);
-        INSTANTIATE_COMPRESS(13);
-        INSTANTIATE_COMPRESS(14);
-        INSTANTIATE_COMPRESS(15);
-        INSTANTIATE_COMPRESS(16);
-        INSTANTIATE_COMPRESS(17);
-        INSTANTIATE_COMPRESS(18);
-        INSTANTIATE_COMPRESS(19);
-        INSTANTIATE_COMPRESS(20);
-        INSTANTIATE_COMPRESS(21);
-        INSTANTIATE_COMPRESS(22);
-        INSTANTIATE_COMPRESS(23);
-        INSTANTIATE_COMPRESS(24);
-        INSTANTIATE_COMPRESS(25);
-        INSTANTIATE_COMPRESS(26);
-        INSTANTIATE_COMPRESS(27);
-        INSTANTIATE_COMPRESS(28);
+    if (channelCount >= 1 && channelCount <= FCC_LIMIT) {
+        fx_rs_drc_compress_f32(buffer, frameCount, channelCount, inputAmp, inverseScale,
+                               knee_threshold_, alpha_attack_, alpha_release_, kSlope, &state_,
+                               &compressor_gain_);
+        return;
     }
     LOG_ALWAYS_FATAL("%s: channelCount: %zu not supported", __func__, channelCount);
 }

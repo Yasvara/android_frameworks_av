@@ -6,6 +6,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 #![allow(clippy::too_many_arguments)]
+#![allow(unsafe_op_in_unsafe_fn)]
 
 pub mod fir_gen;
 pub mod fir_process_f32;

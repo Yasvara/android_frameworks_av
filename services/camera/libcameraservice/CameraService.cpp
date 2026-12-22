@@ -3183,9 +3183,9 @@ Status CameraService::turnOnTorchWithStrengthLevel(const std::string& unresolved
                 "Camera ID \"%s\" is a not valid camera ID", cameraId.c_str());
     }
 
+    TorchModeStatus status = TorchModeStatus::AVAILABLE_OFF;
     {
         Mutex::Autolock al(mTorchStatusMutex);
-        TorchModeStatus status;
         status_t err = getTorchStatusLocked(cameraId, &status);
         if (err != OK) {
             if (err == NAME_NOT_FOUND) {
@@ -3221,8 +3221,10 @@ Status CameraService::turnOnTorchWithStrengthLevel(const std::string& unresolved
         updateTorchUidMapLocked(cameraId, uid);
     }
     // Check if the current torch strength level is same as the new one.
-    bool shouldSkipTorchStrengthUpdates = mCameraProviderManager->shouldSkipTorchStrengthUpdate(
-            cameraId, torchStrength);
+    // Never skip strength broadcasts when transitioning from OFF -> ON, in case
+    // the vendor HAL omitted an async torchModeStatusChange callback.
+    bool shouldSkipTorchStrengthUpdates = (status == TorchModeStatus::AVAILABLE_ON) &&
+            mCameraProviderManager->shouldSkipTorchStrengthUpdate(cameraId, torchStrength);
 
     status_t err = mFlashlight->turnOnTorchWithStrengthLevel(cameraId, torchStrength);
 
@@ -3265,6 +3267,15 @@ Status CameraService::turnOnTorchWithStrengthLevel(const std::string& unresolved
             mTorchClientMap.replaceValueAt(index, clientBinder);
         }
         clientBinder->linkToDeath(this);
+    }
+
+    {
+        // Sync mTorchStatusMap idempotently in case vendor HAL omits async
+        // torchModeStatusChange(AVAILABLE_ON) on logical multi-camera IDs.
+        SystemCameraKind systemCameraKind = SystemCameraKind::PUBLIC;
+        getSystemCameraKind(cameraId, &systemCameraKind);
+        Mutex::Autolock al(mTorchStatusMutex);
+        onTorchStatusChangedLocked(cameraId, TorchModeStatus::AVAILABLE_ON, systemCameraKind);
     }
 
     int clientPid = getCallingPid();
@@ -3407,6 +3418,17 @@ Status CameraService::setTorchMode(const std::string& unresolvedCameraId, bool e
         } else if (index != NAME_NOT_FOUND) {
             mTorchClientMap.valueAt(index)->unlinkToDeath(this);
         }
+    }
+
+    {
+        // Sync mTorchStatusMap idempotently in case vendor HAL omits async
+        // torchModeStatusChange on logical multi-camera IDs.
+        SystemCameraKind systemCameraKind = SystemCameraKind::PUBLIC;
+        getSystemCameraKind(cameraId, &systemCameraKind);
+        Mutex::Autolock al(mTorchStatusMutex);
+        onTorchStatusChangedLocked(cameraId,
+                enabled ? TorchModeStatus::AVAILABLE_ON : TorchModeStatus::AVAILABLE_OFF,
+                systemCameraKind);
     }
 
     int clientPid = getCallingPid();

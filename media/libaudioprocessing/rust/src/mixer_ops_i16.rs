@@ -512,6 +512,7 @@ mod neon {
         (v as i16) as i32 == v
     }
 
+    #[target_feature(enable = "neon")]
     pub unsafe fn mix_i16_to_i32_vol_stereo(
         out: *mut i32,
         inp: *const i16,
@@ -597,6 +598,7 @@ mod neon {
         }
     }
 
+    #[target_feature(enable = "neon")]
     pub unsafe fn mix_i16_to_i32_ramp_stereo(
         out: *mut i32,
         inp: *const i16,
@@ -685,6 +687,7 @@ mod neon {
         }
     }
 
+    #[target_feature(enable = "neon")]
     pub unsafe fn mix_i16_to_i16_vol_stereo(
         out: *mut i16,
         inp: *const i16,
@@ -768,6 +771,7 @@ mod neon {
         }
     }
 
+    #[target_feature(enable = "neon")]
     pub unsafe fn mix_i16_to_i16_ramp_stereo(
         out: *mut i16,
         inp: *const i16,
@@ -851,6 +855,7 @@ mod neon {
         }
     }
 
+    #[target_feature(enable = "neon")]
     pub unsafe fn mix_i16_to_i32_vol_mono_expand(
         out: *mut i32,
         inp: *const i16,
@@ -903,6 +908,7 @@ mod neon {
         }
     }
 
+    #[target_feature(enable = "neon")]
     pub unsafe fn mix_i16_to_i32_ramp_mono_expand(
         out: *mut i32,
         inp: *const i16,
@@ -981,6 +987,7 @@ mod neon {
         }
     }
 
+    #[target_feature(enable = "neon")]
     pub unsafe fn mix_i16_to_i32_vol_multi(
         out: *mut i32,
         inp: *const i16,
@@ -1047,6 +1054,7 @@ mod neon {
         }
     }
 
+    #[target_feature(enable = "neon")]
     pub unsafe fn mix_i16_to_i32_ramp_multi(
         out: *mut i32,
         inp: *const i16,
@@ -1150,6 +1158,7 @@ mod neon {
         }
     }
 
+    #[target_feature(enable = "neon")]
     pub unsafe fn mix_i16_to_i16_vol_multi(
         out: *mut i16,
         inp: *const i16,
@@ -1220,6 +1229,7 @@ mod neon {
         }
     }
 
+    #[target_feature(enable = "neon")]
     pub unsafe fn mix_i16_to_i16_ramp_multi(
         out: *mut i16,
         inp: *const i16,
@@ -1327,6 +1337,7 @@ mod neon {
         }
     }
 
+    #[target_feature(enable = "neon")]
     pub unsafe fn mix_i16_to_i32_aux(
         aux: *mut i32,
         inp: *const i16,
@@ -1402,6 +1413,7 @@ mod neon {
         }
     }
 
+    #[target_feature(enable = "neon")]
     pub unsafe fn clamp_i32_q4_27_to_i16(out: *mut i16, inp: *const i32, sample_count: usize) {
         let mut i = 0usize;
         unsafe {
@@ -1444,7 +1456,7 @@ mod neon {
 ///
 /// - When `accumulate == true`, adds into `out` (`mulAddRL` / `MIXTYPE_MULTI`).
 /// - When `accumulate == false`, overwrites `out` (`mulRL` / `MIXTYPE_MULTI_SAVEONLY`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ap_rs_mix_i16_to_i32_vol_stereo(
     out: *mut i32,
     inp: *const i16,
@@ -1469,7 +1481,7 @@ pub extern "C" fn ap_rs_mix_i16_to_i32_vol_stereo(
 /// Mix interleaved stereo `i16` (Q0.15) into stereo `i32` (Q4.27) with U4.28 volume ramping.
 ///
 /// Per frame: `gain = vol >> 16`, `out += sample * gain` (or `=` if `!accumulate`), `vol += inc`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ap_rs_mix_i16_to_i32_ramp_stereo(
     out: *mut i32,
     inp: *const i16,
@@ -1515,7 +1527,7 @@ pub extern "C" fn ap_rs_mix_i16_to_i32_ramp_stereo(
 ///
 /// Each channel computes `clamp16((sample * vol) >> 12)` (`MixMul<int16_t, int16_t, int16_t>`).
 /// When `accumulate == true`, performs saturating `i16` addition into `out`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ap_rs_mix_i16_to_i16_vol_stereo(
     out: *mut i16,
     inp: *const i16,
@@ -1541,7 +1553,7 @@ pub extern "C" fn ap_rs_mix_i16_to_i16_vol_stereo(
 ///
 /// Each channel computes `clamp16((sample * (vol >> 16)) >> 12)` (`MixMul<int16_t, int16_t, int32_t>`).
 /// When `accumulate == true`, performs saturating `i16` addition into `out`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ap_rs_mix_i16_to_i16_ramp_stereo(
     out: *mut i16,
     inp: *const i16,
@@ -1585,7 +1597,7 @@ pub extern "C" fn ap_rs_mix_i16_to_i16_ramp_stereo(
 
 /// Expand mono `i16` (Q0.15) into stereo `i32` (Q4.27) with constant U4.12 L/R volumes.
 /// Matches `track__16BitsMono` / `MIXTYPE_MONOEXPAND`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ap_rs_mix_i16_to_i32_vol_mono_expand(
     out: *mut i32,
     inp: *const i16,
@@ -1609,7 +1621,7 @@ pub extern "C" fn ap_rs_mix_i16_to_i32_vol_mono_expand(
 
 /// Expand mono `i16` (Q0.15) into stereo `i32` (Q4.27) with U4.28 L/R volume ramping.
 /// Matches `track__16BitsMono` / `MIXTYPE_MONOEXPAND` with ramp.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ap_rs_mix_i16_to_i32_ramp_mono_expand(
     out: *mut i32,
     inp: *const i16,
@@ -1653,7 +1665,7 @@ pub extern "C" fn ap_rs_mix_i16_to_i32_ramp_mono_expand(
 
 /// Mix multichannel `i16` (Q0.15) into multichannel `i32` (Q4.27) with uniform U4.12 volume.
 /// Matches `MIXTYPE_MULTI_MONOVOL` (`accumulate == true`) and `MIXTYPE_MULTI_SAVEONLY_MONOVOL`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ap_rs_mix_i16_to_i32_vol_multi(
     out: *mut i32,
     inp: *const i16,
@@ -1679,7 +1691,7 @@ pub extern "C" fn ap_rs_mix_i16_to_i32_vol_multi(
 }
 
 /// Mix multichannel `i16` (Q0.15) into multichannel `i32` (Q4.27) with uniform U4.28 ramp.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ap_rs_mix_i16_to_i32_ramp_multi(
     out: *mut i32,
     inp: *const i16,
@@ -1703,7 +1715,7 @@ pub extern "C" fn ap_rs_mix_i16_to_i32_ramp_multi(
 }
 
 /// Mix multichannel `i16` (Q0.15) into multichannel `i16` (Q0.15) with uniform U4.12 volume.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ap_rs_mix_i16_to_i16_vol_multi(
     out: *mut i16,
     inp: *const i16,
@@ -1729,7 +1741,7 @@ pub extern "C" fn ap_rs_mix_i16_to_i16_vol_multi(
 }
 
 /// Mix multichannel `i16` (Q0.15) into multichannel `i16` (Q0.15) with uniform U4.28 ramp.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ap_rs_mix_i16_to_i16_ramp_multi(
     out: *mut i16,
     inp: *const i16,
@@ -1757,7 +1769,7 @@ pub extern "C" fn ap_rs_mix_i16_to_i16_ramp_multi(
 /// `aux_vol` and `aux_inc` are U4.28 fixed-point (`aux_inc == 0` for constant aux send).
 /// Matches `AudioMixerOps.h`:
 /// `auxaccum = sum_c(in[c] << 12) / channels; *aux++ += (auxaccum >> 12) * (aux_vol >> 16);`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ap_rs_mix_i16_to_i32_aux(
     aux: *mut i32,
     inp: *const i16,
@@ -1783,7 +1795,7 @@ pub extern "C" fn ap_rs_mix_i16_to_i32_aux(
 ///
 /// Supports both non-overlapping buffers and in-place (`out as *const u8 == inp as *const u8`),
 /// matching `memcpy_to_i16_from_q4_27` in `audio_utils/primitives.c`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ap_rs_clamp_i32_q4_27_to_i16(
     out: *mut i16,
     inp: *const i32,

@@ -19,11 +19,10 @@
 #define ANDROID_SERVICELOG_H
 
 #include <utils/Errors.h>
+#include <utils/RefBase.h>
 #include <utils/String8.h>
-#include <utils/threads.h>
-#include <utils/Vector.h>
 
-#include "media/RingBuffer.h"
+struct MrmServiceLog;
 
 namespace android {
 
@@ -31,19 +30,14 @@ class ServiceLog : public RefBase {
 public:
     ServiceLog();
     explicit ServiceLog(size_t maxNum);
+    ~ServiceLog() override;
 
     void add(const String8 &log);
     String8 toString(const char *linePrefix = NULL) const;
 
 private:
-    size_t mMaxNum;
-    mutable Mutex mLock;
-    RingBuffer<String8> mLogs;
-
-    void addLine(const char *log, const char *prefix, String8 *result) const;
+    MrmServiceLog* mRsLog;
 };
-
-// ----------------------------------------------------------------------------
 
 }; // namespace android
 

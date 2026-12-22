@@ -725,12 +725,10 @@ private:
     // from the render path. See framefx/video.h.
     void updateFramefxVideo();
     // The proxy's surface for a decoder starting in an app that wants its video filtered, connected
-    // to `surface`, so that no frame reaches the app unfiltered; nullptr for the stock path. Asks
-    // for Xiaomi's SR filter, bypassed, which sits in the chain a component starts with.
+    // to `surface`, so that no frame reaches the app unfiltered; nullptr for the stock path.
     sp<Surface> configureFramefxVideo(
             const sp<AMessage> &format, uint32_t flags, const sp<Surface> &surface);
-    void setFramefxSuperres(bool on);
-    // Back to nothing: gives the app's surface back when the proxy had it.
+    // Closes the proxy and clears its target; caller must switch mCodec off the proxy first.
     void closeFramefxVideo();
     // The app sets another surface: the proxy keeps the decoder and changes its window.
     status_t retargetFramefxVideo(const sp<Surface> &surface);
@@ -886,8 +884,6 @@ private:
     sp<Surface> mFramefxTarget;                // the app's surface while in the path
     bool mFramefxDeclined = false;             // not this decoder: the proxy gave up on it
     int64_t mFramefxCheckAtUs = 0;
-    bool mFramefxFiltered = false;             // the SR filter is in this decoder's chain
-    bool mFramefxSuperres = false;             // and not bypassed
 
     DISALLOW_EVIL_CONSTRUCTORS(MediaCodec);
 };

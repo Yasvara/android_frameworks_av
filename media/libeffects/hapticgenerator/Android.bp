@@ -34,6 +34,9 @@ cc_defaults {
         "libutils",
         "libvibratorutils",
     ],
+    static_libs: [
+        "libeffects_hotpath_rs",
+    ],
     header_libs: [
         "libaudioeffects",
     ],

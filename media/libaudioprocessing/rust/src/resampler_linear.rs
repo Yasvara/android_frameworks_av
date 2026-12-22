@@ -308,7 +308,7 @@ pub fn resample_stereo16(
 /// - If `out_frames > 0`, `out` must point to at least `out_frames * 2` writable `i32` values.
 /// - If `in_frames > 0`, `inp` must point to at least `in_frames` readable `i16` values.
 /// - If `consumed_in` is non-null, it must be valid and writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_linear_resample_mono16(
     st: *mut ApLinearState,
     out: *mut i32,
@@ -380,7 +380,7 @@ pub unsafe extern "C" fn ap_rs_linear_resample_mono16(
 /// - If `out_frames > 0`, `out` must point to at least `out_frames * 2` writable `i32` values.
 /// - If `in_frames > 0`, `inp` must point to at least `in_frames * 2` readable `i16` values.
 /// - If `consumed_in` is non-null, it must be valid and writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ap_rs_linear_resample_stereo16(
     st: *mut ApLinearState,
     out: *mut i32,

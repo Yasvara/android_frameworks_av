@@ -23,6 +23,7 @@
 #include <cmath>
 
 #include "Processors.h"
+#include <effects_hotpath_rs.h>
 
 #if defined(__aarch64__) || defined(__ARM_NEON__)
 #ifndef USE_NEON
@@ -59,22 +60,7 @@ std::pair<float, float> getComplexPoleZ(float ringingFrequency, float q, float s
 Ramp::Ramp(size_t channelCount) : mChannelCount(channelCount) {}
 
 void Ramp::process(float *out, const float *in, size_t frameCount) {
-    size_t i = 0;
-#if USE_NEON
-    size_t sampleCount = frameCount * mChannelCount;
-    float32x2_t allZero = vdup_n_f32(0.0f);
-    while (i + 1 < sampleCount) {
-        vst1_f32(out, vmax_f32(vld1_f32(in), allZero));
-        in += 2;
-        out += 2;
-        i += 2;
-    }
-#endif // USE_NEON
-    for (; i < frameCount * mChannelCount; ++i) {
-        *out = *in >= 0.0f ? *in : 0.0f;
-        out++;
-        in++;
-    }
+    fx_rs_hg_ramp_f32(out, in, frameCount * mChannelCount);
 }
 
 // Implementation of SlowEnvelope
@@ -96,9 +82,7 @@ void SlowEnvelope::process(float* out, const float* in, size_t frameCount) {
         mLpfOutBuffer.resize(sampleCount);
         mLpfInBuffer.resize(sampleCount);
     }
-    for (size_t i = 0; i < sampleCount; ++i) {
-        mLpfInBuffer[i] = fabs(in[i]);
-    }
+    fx_rs_hg_abs_f32(mLpfInBuffer.data(), in, sampleCount);
     mLpf->process(mLpfOutBuffer.data(), mLpfInBuffer.data(), frameCount);
     for (size_t i = 0; i < sampleCount; ++i) {
         out[i] = in[i] * pow(mLpfOutBuffer[i] + mEnvOffset, mNormalizationPower);
@@ -135,15 +119,10 @@ void Distortion::process(float *out, const float *in, size_t frameCount) {
     if (sampleCount > mLpfInBuffer.size()) {
         mLpfInBuffer.resize(sampleCount);
     }
-    for (size_t i = 0; i < sampleCount; ++i) {
-        const float x = mInputGain * in[i];
-        mLpfInBuffer[i] = x * x * x / (mCubeThreshold + x * x);  // "Coring" nonlinearity.
-    }
+    fx_rs_hg_distortion_coring_f32(mLpfInBuffer.data(), in, sampleCount, mInputGain,
+                                   mCubeThreshold);
     mLpf->process(out, mLpfInBuffer.data(), frameCount);  // Reduce 3*F components.
-    for (size_t i = 0; i < sampleCount; ++i) {
-        const float x = out[i];
-        out[i] = mOutputGain * x / (1.0f + fabs(x));  // Soft limiter.
-    }
+    fx_rs_hg_distortion_limiter_f32(out, sampleCount, mOutputGain);
 }
 
 void Distortion::setCornerFrequency(float cornerFrequency) {
